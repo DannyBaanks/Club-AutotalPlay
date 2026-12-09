@@ -425,7 +425,13 @@ def test_dbus_parse_unix_bus_address():
 # 3. StatusNotifierBackend (G1 + G3 + G5)
 # ---------------------------------------------------------------------------
 
+_LINUX_SNI_ONLY = pytest.mark.skipif(
+    not sys.platform.startswith("linux") or not hasattr(socket, "AF_UNIX"),
+    reason="StatusNotifierBackend / socketpair AF_UNIX es solo Linux",
+)
 
+
+@_LINUX_SNI_ONLY
 def test_sni_inicio_menu_acciones_actualizacion_y_parada():
     broker = FakeDBusBroker()
     triggered = []
@@ -512,6 +518,7 @@ def test_sni_inicio_menu_acciones_actualizacion_y_parada():
     assert not t.is_alive()
 
 
+@_LINUX_SNI_ONLY
 def test_sni_doble_inicializacion_rechazada():
     broker = FakeDBusBroker()
     backend = StatusNotifierBackend(
@@ -528,6 +535,7 @@ def test_sni_doble_inicializacion_rechazada():
         broker.close()
 
 
+@_LINUX_SNI_ONLY
 def test_sni_retirada_repetida_suspension_reanudacion_y_reinicio_gnome():
     session_broker = FakeDBusBroker()
     system_broker = FakeDBusBroker()
@@ -577,6 +585,7 @@ def test_sni_retirada_repetida_suspension_reanudacion_y_reinicio_gnome():
         system_broker.close()
 
 
+@_LINUX_SNI_ONLY
 def test_sni_arranque_con_sesion_bloqueada_espera_y_recupera():
     broker = FakeDBusBroker(watcher_owner="", screensaver_active=True)
     backend = StatusNotifierBackend(
@@ -602,6 +611,7 @@ def test_sni_arranque_con_sesion_bloqueada_espera_y_recupera():
         broker.close()
 
 
+@_LINUX_SNI_ONLY
 def test_sni_eventos_tardios_despues_de_stopped_no_operan():
     broker = FakeDBusBroker()
     fired = []
