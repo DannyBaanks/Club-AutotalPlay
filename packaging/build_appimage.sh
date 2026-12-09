@@ -14,10 +14,10 @@ VENV="$REPO/.venv"
 APP="club-autotalplay"
 NAME="Club-AutotalPlay"
 RUNTIME="${RUNTIME:-$HOME/.local/bin/appimage-runtime-x86_64}"
-BUILD="$REPO/build"
+BUILD="${BUILD:-$REPO/build}"
 APPDIR="$BUILD/AppDir"
-DIST="$REPO/dist"
-OUT="$DIST/${NAME}-x86_64.AppImage"
+DIST="${DIST:-$REPO/dist}"
+OUT="${OUT:-$DIST/${NAME}-x86_64.AppImage}"
 
 command -v mksquashfs >/dev/null || { echo "falta mksquashfs"; exit 1; }
 [ -x "$RUNTIME" ] || { echo "falta runtime: $RUNTIME"; exit 1; }
@@ -35,8 +35,15 @@ echo "[1/4] pyinstaller (onedir)..."
   --distpath "$BUILD/dist" --workpath "$BUILD/pyi-work" --specpath "$BUILD" \
   --paths "$REPO/src" \
   --add-data "$REPO/src/club_autotalplay/assets:club_autotalplay/assets" \
+  --hidden-import club_autotalplay.tray_lifecycle \
+  --hidden-import club_autotalplay.tray_dbus \
+  --hidden-import club_autotalplay.tray_sni \
+  --hidden-import club_autotalplay.tray_appindicator \
+  --hidden-import club_autotalplay.tray_xembed \
+  --hidden-import club_autotalplay.tray_factory \
   --hidden-import pystray._xorg \
   --hidden-import Xlib.display \
+  --hidden-import Xlib.protocol.event \
   --collect-all pystray \
   --collect-all Xlib \
   "$REPO/packaging/app_entry.py" >/dev/null

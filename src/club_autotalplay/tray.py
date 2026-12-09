@@ -1,34 +1,76 @@
-"""Icono de system tray (patron Sideloadly): corre el daemon + muestra estado.
+"""Subsistema de bandeja de Club-AutotalPlay: daemon desacoplado + backends.
 
-Al lanzar la app se:
-  1. arranca el daemon en un thread (auto-reconnect en segundo plano),
-  2. se muestra un icono en el tray cuyo color refleja el estado:
-       verde  = online
-       ambar  = reconectando / captive
-       rojo   = sin conexion
-  3. CLIC en el icono = abre el panel (GUI). En escritorios donde pystray
-     no tiene menu (backend xorg: sin PyGObject, el caso del AppImage en
-     GNOME) el clic es lo UNICO que llega, por eso la accion por defecto
-     debe abrir algo visible. El panel trae todas las opciones del CLI.
-     Con menu (AppIndicator): Abrir panel, Reconectar, Diagnostico, Log, Salir.
+Arquitectura desacoplada:
+  - El daemon de reconexion WiFi corre independiente (servicio systemd o thread
+    propio si no existe otro proceso vivo).
+  - La bandeja se gestiona mediante `TrayController` + `TrayBackend` con
+    maquina de estados explicita (`TrayState`):
+      1. En GNOME (y escritorios con StatusNotifierWatcher): usa
+         `StatusNotifierBackend` (D-Bus nativo `org.kde.StatusNotifierItem` +
+         `com.canonical.dbusmenu`, sin ventanas X11 y compatible con AppImage)
+         o `AppIndicatorBackend` (GI `AyatanaAppIndicator3` / `AppIndicator3`
+         con fallback GtkStatusIcon deshabilitado).
+      2. En escritorios X11 sin SNI: conserva `XEmbedBackend` endurecido
+         (ICCCM `XWithdrawWindow`, sin `grab_server`, callbacks blindados y
+         deteccion de `MapNotify`/`ReparentNotify`).
+      3. En Windows/macOS: delega a `PlatformTrayBackend` (`pystray`).
 
-Requiere pystray + Pillow (extra 'gui') y un backend de tray (en X11,
-pystray usa AppIndicator/ayatana si esta disponible).
+Todos los estados visuales (`online`, `reconnecting`, `offline`), el menu
+contextual completo, el panel GUI, diagnostico, log y autostart se conservan
+intactos.
 """
 from __future__ import annotations
 
 import logging
+import signal
 import subprocess
 import threading
 import time
+from typing import Callable, Optional, Sequence
 
-from PIL import Image
+try:
+    from PIL import Image
+except Exception:  # pragma: no cover - entornos sin extra [gui]
+    Image = None  # type: ignore[assignment]
 
 from . import core, daemon
-from .launch import open_path, repair_autostart, self_command
 from .assets import icon_path as _icon_path
+from .launch import open_path, repair_autostart, self_command
+from .tray_appindicator import AppIndicatorBackend
+from .tray_factory import BackendCapabilities, BackendSelection, TrayBackendFactory
+from .tray_lifecycle import (
+    MenuEntry,
+    TrayBackend,
+    TrayBackendError,
+    TrayBackendUnavailableError,
+    TrayLifecycle,
+    TraySnapshot,
+    TrayState,
+)
+from .tray_sni import StatusNotifierBackend
+from .tray_xembed import PlatformTrayBackend, XEmbedBackend, patch_pystray_xorg
 
 log = logging.getLogger("club_autotalplay.tray")
+
+__all__ = [
+    "AppIndicatorBackend",
+    "BackendCapabilities",
+    "BackendSelection",
+    "MenuEntry",
+    "PlatformTrayBackend",
+    "StatusNotifierBackend",
+    "TrayApp",
+    "TrayBackend",
+    "TrayBackendError",
+    "TrayBackendFactory",
+    "TrayBackendUnavailableError",
+    "TrayController",
+    "TrayLifecycle",
+    "TraySnapshot",
+    "TrayState",
+    "XEmbedBackend",
+    "run",
+]
 
 
 def _state_name(state):
@@ -38,7 +80,12 @@ def _state_name(state):
     if state.get("online"):
         return "online"
     if state.get("probe") == "captive" or state.get("last_action") in (
-        "granted", "granted-cached", "granted-after-bounce", "bounced", "cooldown", "bounce-cooldown",
+        "granted",
+        "granted-cached",
+        "granted-after-bounce",
+        "bounced",
+        "cooldown",
+        "bounce-cooldown",
     ):
         return "reconnecting"
     return "offline"
@@ -55,138 +102,341 @@ def _title(state):
     return f"Club-AutotalPlay — {ssid} (sin conexión)"
 
 
+def _snapshot_from_state(state) -> TraySnapshot:
+    sname = _state_name(state)
+    return TraySnapshot(
+        state_name=sname,
+        title=_title(state),
+        icon_path=_icon_path(sname),
+    )
+
+
 def _patch_xorg_no_grab():
-    """Quita el grab_server() del backend xorg de pystray. True si parcheo.
-
-    pystray._xorg._get_systray_manager hace grab_server() para preguntar
-    quien es la bandeja: mientras dura, NINGUN otro cliente X (ni gnome-shell)
-    puede dibujar. Si la bandeja no existe (GNOME al bloquear la pantalla)
-    pystray lo reintenta en cada actualizacion. Con eso, cerrar la tapa dejaba
-    todo congelado menos el mouse (2026-11-04, confirmado matando el tray).
-    El grab solo evita una carrera teorica entre leer el dueño y pedir el
-    dock; si el dueño muere en medio, pystray re-docka con DestroyNotify.
-    """
-    try:
-        import pystray._xorg as xorg
-        import Xlib.X
-    except Exception:
-        return False  # otro backend (win32, appindicator) o sin python-xlib
-    cls = getattr(xorg, "Icon", None)
-    if cls is None or not hasattr(cls, "_get_systray_manager"):
-        return False  # pystray cambio por dentro: no adivinar
-
-    def _get_systray_manager(self):
-        owner = self._display.get_selection_owner(self._net_system_tray_sx)
-        if owner != Xlib.X.NONE:
-            return self._display.create_resource_object("window", owner.id)
-        return None
-
-    cls._get_systray_manager = _get_systray_manager
-    _patch_xorg_withdraw_when_orphan(cls)
-    return True
+    """Compatibilidad: aplica el blindaje G2 completo a `pystray._xorg.Icon`."""
+    return patch_pystray_xorg()
 
 
 def _patch_xorg_withdraw_when_orphan(cls):
-    """Sin bandeja, el icono se retira (unmap) y espera callado.
+    """Compatibilidad historica: delega al parche completo de `pystray._xorg`."""
+    if cls is None or not (
+        hasattr(cls, "_on_destroy_notify") and hasattr(cls, "_update_icon")
+    ):
+        return False
+    return patch_pystray_xorg()
 
-    Al bloquear la pantalla GNOME destruye la bandeja; X devuelve nuestra
-    ventana 24x24 a la raiz y la deja MAPEADA. Mutter la toma como ventana
-    normal y entra en un ciclo enmarcar/mapear/desmapear/destruir (~12 Hz,
-    Xorg al 80-100 % de CPU): la pantalla de bloqueo nunca termina y todo
-    queda congelado menos el mouse (medido en vivo 2026-11-14 con xev;
-    matar solo el tray bajo Xorg de 100 % a 0 %).
+
+class TrayController:
+    """Coordina un unico `TrayBackend` activo y garantiza invariantes G3.
+
+    Invariantes reforzados:
+      - Un unico backend activo a la vez (invariante 1).
+      - Cambios o recuperaciones siempre detienen y limpian el backend previo
+        antes de crear uno nuevo (cero ventanas XEmbed huerfanas).
+      - Los errores de bandeja se encapsulan y recuperan de forma acotada sin
+        tumbar ni bloquear el proceso ni el daemon.
     """
-    orig_destroy = getattr(cls, "_on_destroy_notify", None)
-    orig_update = getattr(cls, "_update_icon", None)
-    if orig_destroy is None or orig_update is None:
-        return False  # pystray cambio por dentro: no adivinar
 
-    def _withdraw(self):
+    def __init__(
+        self,
+        *,
+        backend_factory: Callable[[], TrayBackend],
+        menu: Sequence[MenuEntry],
+        max_restarts: int = 3,
+        restart_delay: float = 0.5,
+    ) -> None:
+        self._backend_factory = backend_factory
+        self._menu = tuple(menu)
+        self._max_restarts = max_restarts
+        self._restart_delay = restart_delay
+        self._lock = threading.RLock()
+        self._backend: Optional[TrayBackend] = None
+        self._stop_event = threading.Event()
+        self._started = False
+        self._last_snapshot: Optional[TraySnapshot] = None
+
+    @property
+    def backend(self) -> Optional[TrayBackend]:
+        with self._lock:
+            return self._backend
+
+    @property
+    def state(self) -> TrayState:
+        with self._lock:
+            if self._backend is None:
+                return (
+                    TrayState.STOPPED
+                    if self._stop_event.is_set()
+                    else TrayState.UNINITIALIZED
+                )
+            return self._backend.state
+
+    def start(self, initial: TraySnapshot) -> TrayBackend:
+        """Crea e inicia un unico backend. Rechaza doble inicializacion."""
+        with self._lock:
+            if self._started and self._backend is not None and not self._backend.lifecycle.is_terminal:
+                raise TrayBackendError("TrayController ya tiene un backend activo")
+            if self._stop_event.is_set():
+                raise TrayBackendError("TrayController ya fue detenido")
+            self._last_snapshot = initial
+            backend = self._backend_factory()
+            backend.start(initial, self._menu)
+            self._backend = backend
+            self._started = True
+            return backend
+
+    def switch_backend(
+        self,
+        new_backend: TrayBackend,
+        snapshot: Optional[TraySnapshot] = None,
+        reason: str = "cambio de backend",
+    ) -> TrayBackend:
+        """Detiene y limpia el backend anterior antes de activar `new_backend`."""
+        with self._lock:
+            prev = self._backend
+            self._backend = None
+        if prev is not None:
+            try:
+                prev.stop(reason=reason)
+            except Exception as exc:
+                log.debug("controller: error cerrando backend previo %s: %s", prev.name, exc)
+        with self._lock:
+            if self._stop_event.is_set():
+                new_backend.stop(reason="controller detenido")
+                raise TrayBackendError("TrayController ya fue detenido")
+            snap = snapshot or self._last_snapshot or _snapshot_from_state({})
+            self._last_snapshot = snap
+            new_backend.start(snap, self._menu)
+            self._backend = new_backend
+            self._started = True
+            return new_backend
+
+    def update(self, snapshot: TraySnapshot) -> bool:
+        with self._lock:
+            self._last_snapshot = snapshot
+            backend = self._backend
+        if backend is None or self._stop_event.is_set():
+            return False
         try:
-            self._window.unmap()
-            self._display.flush()
-        except Exception as e:  # la ventana pudo morir; no tumbar el mainloop
-            log.debug("no pude retirar el icono: %s", e)
+            return backend.update(snapshot)
+        except Exception as exc:
+            log.debug("controller: update fallo en %s: %s", backend.name, exc)
+            return False
 
-    def _on_destroy_notify(self, event):
-        manager = self._systray_manager
-        if manager is None or event.window.id != manager.id:
-            return
-        self._systray_manager = None
-        self._dock_window()  # ¿ya hay otra bandeja? (sin grab)
-        if not self._systray_manager:
-            _withdraw(self)
-            log.info("tray xorg: bandeja desaparecio; icono retirado")
+    def suspend(self, reason: str = "") -> None:
+        with self._lock:
+            backend = self._backend
+        if backend is not None:
+            try:
+                backend.suspend(reason=reason)
+            except Exception as exc:
+                log.debug("controller: suspend fallo en %s: %s", backend.name, exc)
 
-    def _update_icon(self):
-        if not self._systray_manager and self._get_systray_manager() is None:
-            return  # sin bandeja (pantalla bloqueada): seguir retirado
-        orig_update(self)
+    def recover(self, reason: str = "") -> bool:
+        with self._lock:
+            backend = self._backend
+        if backend is None or self._stop_event.is_set():
+            return False
+        try:
+            return backend.recover(reason=reason)
+        except Exception as exc:
+            log.debug("controller: recover fallo en %s: %s", backend.name, exc)
+            return False
 
-    cls._on_destroy_notify = _on_destroy_notify
-    cls._update_icon = _update_icon
-    return True
+    def run_forever(self, initial: TraySnapshot) -> None:
+        """Ejecuta el backend con recuperacion acotada ante excepciones."""
+        restarts = 0
+        snap = initial
+        while not self._stop_event.is_set():
+            backend = self.backend
+            if backend is None:
+                try:
+                    backend = self.start(snap)
+                except Exception as exc:
+                    log.error("tray: fallo al iniciar backend: %s", exc)
+                    restarts += 1
+                    if restarts > self._max_restarts or self._stop_event.is_set():
+                        return
+                    self._stop_event.wait(self._restart_delay)
+                    continue
+
+            try:
+                backend.run_loop()
+            except Exception as exc:
+                log.error("tray: excepcion en backend %s: %s", backend.name, exc)
+                try:
+                    backend.lifecycle.mark_failed(reason=str(exc))
+                except Exception:
+                    pass
+
+            if self._stop_event.is_set():
+                break
+
+            failed = backend.state is TrayState.FAILED
+            # Limpiar siempre el backend que termino antes de reintentar
+            try:
+                backend.stop(reason="limpieza post-loop")
+            except Exception:
+                pass
+            with self._lock:
+                if self._backend is backend:
+                    self._backend = None
+                    self._started = False
+                    if self._last_snapshot is not None:
+                        snap = self._last_snapshot
+
+            if not failed:
+                # Salida limpia solicitada por el usuario o por stop()
+                break
+
+            restarts += 1
+            if restarts > self._max_restarts:
+                log.error(
+                    "tray: se alcanzo el limite de recuperaciones (%d); "
+                    "bandeja detenida sin bloquear el daemon",
+                    self._max_restarts,
+                )
+                break
+            log.info(
+                "tray: recuperando backend tras fallo (intento %d/%d)",
+                restarts,
+                self._max_restarts,
+            )
+            self._stop_event.wait(self._restart_delay)
+
+    def stop(self, reason: str = "") -> None:
+        self._stop_event.set()
+        with self._lock:
+            backend = self._backend
+        if backend is not None:
+            try:
+                backend.stop(reason=reason or "controller stop")
+            except Exception as exc:
+                log.debug("controller: error en stop(%s): %s", backend.name, exc)
 
 
 class TrayApp:
-    def __init__(self):
+    """Aplicacion de bandeja desacoplada del daemon de reconexion."""
+
+    def __init__(
+        self,
+        *,
+        backend: Optional[TrayBackend] = None,
+        preferred_backend: Optional[str] = None,
+        poll_interval: float = 2.0,
+    ) -> None:
         self._stop = threading.Event()
-        self._icon = None
+        self._icon = None  # compatibilidad con tests existentes
+        self._injected_backend = backend
+        self._preferred_backend = preferred_backend
+        self._poll_interval = poll_interval
+        self._controller: Optional[TrayController] = None
+        self._watcher: Optional[threading.Thread] = None
+        self._daemon_worker: Optional[threading.Thread] = None
+        self._owns_daemon = False
         self._gui_proc = None
         self._diag_proc = None
+        self._selection: Optional[BackendSelection] = None
 
-    # --- daemon existente ---------------------------------------------------
+    @property
+    def controller(self) -> Optional[TrayController]:
+        return self._controller
+
+    @property
+    def backend(self) -> Optional[TrayBackend]:
+        if self._controller is not None:
+            return self._controller.backend
+        return self._injected_backend
+
+    @property
+    def selection(self) -> Optional[BackendSelection]:
+        return self._selection
+
+    # --- daemon existente (ciclo de vida separado de la bandeja) ------------
+
     @staticmethod
     def _daemon_already_running():
-        """¿Hay ya un daemon vivo (p.ej. el servicio systemd)?
-
-        Sondea el LOCK DE VIDA del daemon (daemon.lock con flock/msvcrt),
-        no el pid del state.json: tras un reboot el state queda "viejo" por
-        definición y el guard viejo dejaba spawnear un segundo daemon aunque
-        el servicio ya estuviera arrancando (pasó en el boot del 2026-10-13).
-        El kernel libera el lock cuando el proceso muere: no hay ventana de
-        estado estancado.
-        """
+        """¿Hay ya un daemon vivo (p.ej. el servicio systemd)?"""
         return daemon.daemon_alive()
 
-    # --- threads -----------------------------------------------------------
     def _daemon_thread(self):
-        # daemon.run es bloqueante; corre en este thread. Usa su propio loop.
+        # daemon.run es bloqueante; corre en este thread con su propio loop.
         daemon.run(poll=core.POLL_SECONDS)
+
+    def _ensure_daemon(self) -> None:
+        if self._daemon_already_running():
+            log.info("daemon ya corriendo (servicio); el tray solo lo observa")
+            self._owns_daemon = False
+            return
+        log.info("tray arrancando (daemon en background)")
+        self._owns_daemon = True
+        self._daemon_worker = threading.Thread(
+            target=self._daemon_thread, daemon=True, name="daemon"
+        )
+        self._daemon_worker.start()
+
+    # --- watcher de estado --------------------------------------------------
 
     def _watcher_thread(self):
         """Lee state.json cada 2 s y actualiza el icono SOLO si cambio.
 
-        Cada asignacion a icon/title es un viaje al mainloop de pystray; en
-        el backend xorg eso re-docka el icono (antes con grab_server). Antes
-        se reasignaba cada 2 s aunque nada cambiara: GNOME se congelaba al
-        cerrar la tapa (2026-11-04). Ver _patch_xorg_no_grab.
+        Invariantes:
+          - Nunca envia actualizaciones cuando el backend esta retirado,
+            suspendido o detenido.
+          - Si el backend XEmbed esta en SUSPENDED, solicita `recover()` cada
+            ~6 s sin mutar titulo ni icono mientras siga retirado.
+          - Mantiene compatibilidad directa cuando `self._icon` fue inyectado
+            en pruebas unitarias heredadas.
         """
-        shown = None
+        shown: Optional[tuple[str, str]] = None
         ticks = 0
         while not self._stop.is_set():
             state = core.load_state()
-            want = (_state_name(state), _title(state))
+            snap = _snapshot_from_state(state)
+            want = (snap.state_name, snap.title)
             ticks += 1
-            # backend xorg sin bandeja (pantalla bloqueada): reintenta el dock
-            # cada ~6 s; _update_icon parcheado no hace nada si aun no hay.
-            if (shown is not None and ticks % 3 == 0
-                    and getattr(self._icon, "_systray_manager", True) is None):
-                shown = None
-            if self._icon is not None and want != shown:
-                try:
-                    self._icon.icon = Image.open(_icon_path(want[0]))
-                    self._icon.title = want[1]
-                    shown = want
-                except Exception as e:
-                    log.debug("no pude actualizar icono: %s", e)
-            self._stop.wait(2.0)
 
-    # --- acciones del menu -------------------------------------------------
-    def _reconnect_now(self):
+            controller = self._controller
+            if controller is not None:
+                backend = controller.backend
+                if backend is not None:
+                    bstate = backend.state
+                    if bstate is TrayState.STOPPED:
+                        break
+                    if bstate is TrayState.SUSPENDED:
+                        # Solo XEmbed necesita sondeo periodico para redock;
+                        # SNI/AppIndicator reaccionan por eventos D-Bus.
+                        if backend.name == "xembed" and ticks % 3 == 0:
+                            if controller.recover(reason="sondeo bandeja Xorg"):
+                                shown = None
+                    elif bstate is TrayState.ACTIVE and want != shown:
+                        if controller.update(snap):
+                            shown = want
+            elif self._icon is not None:
+                # Ruta de compatibilidad para tests heredados que inyectan `_icon`.
+                if (
+                    shown is not None
+                    and ticks % 3 == 0
+                    and getattr(self._icon, "_systray_manager", True) is None
+                ):
+                    shown = None
+                if want != shown:
+                    try:
+                        self._icon.icon = Image.open(snap.icon_path)
+                        self._icon.title = snap.title
+                        shown = want
+                    except Exception as e:
+                        log.debug("no pude actualizar icono: %s", e)
+
+            self._stop.wait(self._poll_interval)
+
+    # --- acciones del menu (todas preservadas) ------------------------------
+
+    def _reconnect_now(self, *_args):
         # dispara un ciclo inmediato (el daemon tambien lo hace; el grant es
         # idempotente y hay cooldown en state.json)
-        threading.Thread(target=daemon.run_once, daemon=True).start()
+        threading.Thread(
+            target=daemon.run_once, daemon=True, name="manual-reconnect"
+        ).start()
 
     @staticmethod
     def _spawn(proc, *args):
@@ -200,11 +450,7 @@ class TrayApp:
             return proc
 
     def _open_gui(self, *args):
-        """Abre el panel en un PROCESO aparte (una sola instancia).
-
-        Antes se creaba tk.Tk() dentro del thread de pystray: Tkinter no es
-        seguro fuera del thread principal y un segundo clic abria otra raiz.
-        """
+        """Abre el panel en un PROCESO aparte (una sola instancia)."""
         self._gui_proc = self._spawn(self._gui_proc, "gui")
 
     def _open_diag(self, *args):
@@ -214,46 +460,117 @@ class TrayApp:
     def _open_log(self, *args):
         open_path(core.LOG_PATH)
 
-    def _quit(self, icon, item):
+    def _quit(self, *_args):
+        self.stop(reason="accion Salir del usuario")
+
+    def stop(self, reason: str = "stop") -> None:
+        """Detiene bandeja e hilo de vigilancia de forma idempotente y limpia."""
         self._stop.set()
+        if self._controller is not None:
+            self._controller.stop(reason=reason)
         if self._icon is not None:
-            self._icon.stop()
+            try:
+                self._icon.stop()
+            except Exception:
+                pass
+        watcher = self._watcher
+        if (
+            watcher is not None
+            and watcher.is_alive()
+            and watcher is not threading.current_thread()
+        ):
+            watcher.join(timeout=3.0)
 
-    # --- arranque ----------------------------------------------------------
-    def run(self):
-        import pystray
-        from pystray import Menu, MenuItem
-
-        core.setup_logging()
-        repair_autostart()
-        if _patch_xorg_no_grab():
-            log.info("tray xorg: sin grab_server")
-
-        # el daemon: solo se spawnea si no hay otro vivo (servicio systemd).
-        # si ya corre uno, el tray solo lo observa (lee su state.json).
-        if self._daemon_already_running():
-            log.info("daemon ya corriendo (servicio); el tray solo lo observa")
-        else:
-            log.info("tray arrancando (daemon en background)")
-            threading.Thread(target=self._daemon_thread, daemon=True, name="daemon").start()
-
-        menu = Menu(
-            MenuItem("Abrir panel", self._open_gui, default=True),
-            MenuItem("Reconectar ahora", self._reconnect_now),
-            MenuItem("Diagnóstico", self._open_diag),
-            MenuItem("Abrir log completo", self._open_log),
-            Menu.SEPARATOR,
-            MenuItem("Salir", self._quit),
+    def _build_menu_entries(self) -> tuple[MenuEntry, ...]:
+        return (
+            MenuEntry(
+                id="open-gui",
+                label="Abrir panel",
+                callback=self._open_gui,
+                default=True,
+            ),
+            MenuEntry(
+                id="reconnect",
+                label="Reconectar ahora",
+                callback=self._reconnect_now,
+            ),
+            MenuEntry(
+                id="diag",
+                label="Diagnóstico",
+                callback=self._open_diag,
+            ),
+            MenuEntry(
+                id="open-log",
+                label="Abrir log completo",
+                callback=self._open_log,
+            ),
+            MenuEntry(id="sep-1", separator=True),
+            MenuEntry(
+                id="quit",
+                label="Salir",
+                callback=self._quit,
+            ),
         )
 
-        # icono inicial = offline hasta que el daemon publique estado
-        image = Image.open(_icon_path("offline"))
-        self._icon = pystray.Icon("club-autotalplay", image, "Club-AutotalPlay", menu)
+    def _create_backend(self) -> TrayBackend:
+        if self._injected_backend is not None:
+            backend = self._injected_backend
+            self._injected_backend = None
+            return backend
+        backend, selection = TrayBackendFactory.create(
+            preferred=self._preferred_backend
+        )
+        self._selection = selection
+        return backend
 
-        # watcher que pinta el estado real
-        threading.Thread(target=self._watcher_thread, daemon=True, name="watcher").start()
+    def _install_signal_handlers(self) -> None:
+        if threading.current_thread() is not threading.main_thread():
+            return
 
-        self._icon.run()  # bloqueante; corre el loop del tray
+        def _handle_sig(signum, _frame):
+            log.info("tray: recibi senal %s, cerrando limpiamente", signum)
+            self.stop(reason=f"senal {signum}")
+
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            try:
+                signal.signal(sig, _handle_sig)
+            except Exception:
+                pass
+
+    # --- arranque -----------------------------------------------------------
+
+    def run(self):
+        core.setup_logging()
+        repair_autostart()
+        self._install_signal_handlers()
+
+        # 1. Ciclo de vida del daemon (independiente de la bandeja)
+        self._ensure_daemon()
+
+        # 2. Ciclo de vida de la bandeja (seleccion determinista + FSM)
+        initial_state = core.load_state()
+        initial_snapshot = _snapshot_from_state(initial_state or {})
+        menu_entries = self._build_menu_entries()
+
+        self._controller = TrayController(
+            backend_factory=self._create_backend,
+            menu=menu_entries,
+        )
+
+        self._watcher = threading.Thread(
+            target=self._watcher_thread, daemon=True, name="watcher"
+        )
+        self._watcher.start()
+
+        try:
+            self._controller.run_forever(initial_snapshot)
+        except Exception as exc:
+            log.error("tray: error fatal en controlador de bandeja: %s", exc)
+        finally:
+            self._stop.set()
+            self._controller.stop(reason="salida de TrayApp.run")
+            if self._watcher is not None and self._watcher.is_alive():
+                self._watcher.join(timeout=3.0)
 
 
 def run():
