@@ -259,7 +259,7 @@ def test_bring_up_wifi_si_red_propia_prefiere_connection_up(monkeypatch):
     monkeypatch.setattr(core, "_run", fake_run)
     monkeypatch.setattr(core.time, "sleep", lambda s: None)
     assert core.bring_up_wifi() is True
-    assert ["nmcli", "connection", "up", core.SSID] in runs
+    assert ["nmcli", "--wait", str(core.NMCLI_UP_WAIT), "connection", "up", core.SSID] in runs
     assert ["nmcli", "radio", "wifi", "off"] not in runs
 
 
@@ -279,7 +279,7 @@ def test_bring_up_wifi_sin_red(monkeypatch):
     monkeypatch.setattr(core, "_run", fake_run)
     monkeypatch.setattr(core.time, "sleep", lambda s: None)
     assert core.bring_up_wifi() is True
-    assert ["nmcli", "connection", "up", core.SSID] in runs
+    assert ["nmcli", "--wait", str(core.NMCLI_UP_WAIT), "connection", "up", core.SSID] in runs
     assert ["nmcli", "radio", "wifi", "off"] not in runs
 
 
@@ -325,7 +325,7 @@ def test_interlock_activo_no_apaga_radio(monkeypatch, tmp_path):
     monkeypatch.setattr(core.time, "sleep", lambda s: None)
 
     assert core.bring_up_wifi() is True
-    assert ["nmcli", "connection", "up", core.SSID] in runs
+    assert ["nmcli", "--wait", str(core.NMCLI_UP_WAIT), "connection", "up", core.SSID] in runs
     assert ["nmcli", "radio", "wifi", "off"] not in runs
 
 
@@ -356,7 +356,7 @@ def test_sin_hotspot_tambien_prefiere_connection_up(monkeypatch, tmp_path):
     monkeypatch.setattr(core.time, "sleep", lambda s: None)
 
     assert core.bring_up_wifi() is True
-    assert ["nmcli", "connection", "up", core.SSID] in runs
+    assert ["nmcli", "--wait", str(core.NMCLI_UP_WAIT), "connection", "up", core.SSID] in runs
     assert ["nmcli", "radio", "wifi", "off"] not in runs
 
 
@@ -382,7 +382,7 @@ def test_interlock_fallback_a_radio_si_connection_up_falla(monkeypatch, tmp_path
     monkeypatch.setattr(core.time, "sleep", lambda s: None)
 
     assert core.bring_up_wifi() is False
-    assert ["nmcli", "connection", "up", core.SSID] in runs   # suave, primero
+    assert ["nmcli", "--wait", str(core.NMCLI_UP_WAIT), "connection", "up", core.SSID] in runs   # suave, primero
     assert ["nmcli", "radio", "wifi", "off"] in runs          # ultimo recurso
 
 
@@ -397,7 +397,7 @@ def test_bring_up_wifi_respeta_cambio_manual_a_otra_red(monkeypatch):
     monkeypatch.setattr(core.time, "sleep", lambda s: None)
 
     assert core.bring_up_wifi() is False
-    assert runs == [["nmcli", "connection", "up", core.SSID]]
+    assert runs == [["nmcli", "--wait", str(core.NMCLI_UP_WAIT), "connection", "up", core.SSID]]
 
 
 @pytest.mark.parametrize("bring_result", [True, False])
@@ -1456,3 +1456,77 @@ def test_watcher_solo_actualiza_icono_si_cambia_el_estado(monkeypatch):
     app._watcher_thread()
     # 3 cambios reales (online -> offline -> online), 2 asignaciones cada uno
     assert sets == ["icon", "title"] * 3
+
+
+# ---------------------------------------------------------------------------
+# auditoria 2026-12-11: portal 5xx, subred 10.16/16, nmcli up acotado
+# ---------------------------------------------------------------------------
+
+def _captive_5xx(monkeypatch, bring):
+    monkeypatch.setattr(core, "probe", lambda: ("captive", CAPTIVE_LOC))
+    monkeypatch.setattr(core, "current_ssid", lambda: core.SSID)
+    monkeypatch.setattr(core, "current_bssid", lambda: None)
+    monkeypatch.setattr(core, "check_params_binding", lambda p: core.BIND_OK)
+    monkeypatch.setattr(core, "grant_session", lambda p: core.PORTAL_DOWN)
+    monkeypatch.setattr(core, "maybe_autocapture", lambda tag="captive": None)
+    monkeypatch.setattr(core, "save_state", lambda s: None)
+    monkeypatch.setattr(core, "wifi_connected", lambda: True)
+    monkeypatch.setattr(core, "bring_up_wifi", bring)
+    monkeypatch.setattr(core.time, "sleep", lambda s: None)
+
+
+def test_portal_5xx_no_rebotea_y_hace_backoff(monkeypatch):
+    def no_bounce():
+        raise AssertionError("un 5xx del portal no se arregla re-boteando el WiFi")
+
+    _captive_5xx(monkeypatch, no_bounce)
+    state = _fresh_state()
+    assert core.cycle(state) == "portal-down"
+    assert state["portal_backoff"] == core.PORTAL_BACKOFF_START
+    assert state["fail_streak"] == 0
+    # el siguiente ciclo, dentro de la espera, no manda POST
+    monkeypatch.setattr(core, "grant_session",
+                        lambda p: (_ for _ in ()).throw(AssertionError("POST en backoff")))
+    assert core.cycle(state) == "portal-backoff"
+
+
+def test_portal_5xx_backoff_exponencial_con_tope(monkeypatch):
+    _captive_5xx(monkeypatch, lambda: True)
+    state = _fresh_state()
+    esperas = []
+    for _ in range(6):
+        state.pop("portal_down_until", None)  # simula que vencio la espera
+        state["last_grant_attempt"] = ""      # sin cooldown de grant
+        assert core.cycle(state) == "portal-down"
+        esperas.append(state["portal_backoff"])
+    assert esperas == [10, 20, 40, 60, 60, 60]
+
+
+def test_portal_vuelve_limpia_backoff(monkeypatch):
+    _captive_5xx(monkeypatch, lambda: True)
+    monkeypatch.setattr(core, "handle_captive", lambda loc, s: True)
+    state = _fresh_state(portal_backoff=40, portal_down_until="2000-01-01T00:00:00+00:00")
+    assert core.cycle(state) == "granted"
+    assert "portal_backoff" not in state and "portal_down_until" not in state
+
+
+def test_subred_10_16_es_club(monkeypatch):
+    """AP Club 28:6e:da:* dio 10.16.185.x (log 2026-12-08 19:37)."""
+    monkeypatch.delenv(core.ALLOWED_SUBNETS_ENV, raising=False)
+    assert core._ip_allowed("10.16.185.42")
+    assert core._ip_allowed("10.149.223.201")
+    assert not core._ip_allowed("192.168.0.10")
+
+
+def test_nmcli_up_timeout_no_lanza(monkeypatch):
+    """Antes: TimeoutExpired a los 45 s -> 'ciclo exception' (2026-12-08 19:38)."""
+    import subprocess
+
+    def boom(cmd, timeout=15):
+        assert "--wait" in cmd
+        assert timeout <= core.NMCLI_UP_WAIT + 5
+        raise subprocess.TimeoutExpired(cmd, timeout)
+
+    monkeypatch.setattr(core, "_run", boom)
+    r = core._nmcli_connection_up()
+    assert r.returncode != 0

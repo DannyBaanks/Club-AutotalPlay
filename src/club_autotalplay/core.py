@@ -65,6 +65,13 @@ SESSION_SECONDS = 900      # el portal corta ~900 s despues del grant (ver next_
 EXPIRY_LEAD_SECONDS = 20   # abrir la ventana de sondeo rapido este tanto antes
 EXPIRY_TAIL_SECONDS = 60   # ...y mantenerla este tanto despues
 POLL_EXPIRY_SECONDS = 1    # sondeo dentro de la ventana de expiracion
+# Portal caido (HTTP 5xx): el WiFi esta bien, el que falla es el servidor de
+# Totalplay. Log 2026-12-11 04:15-04:30: 15 min de 504 -> 299 POST (~4/s) y
+# un `nmcli connection up` por ciclo que no podia arreglar nada. Ahora: sin
+# reintentos inmediatos, sin bounce, y espera exponencial entre grants.
+PORTAL_BACKOFF_START = 10  # primera espera tras un 5xx (s)
+PORTAL_BACKOFF_MAX = 60    # tope: no tardar mas de esto en notar que volvio
+NMCLI_UP_WAIT = 25         # --wait de `nmcli connection up` (los OK tardan 4-24 s)
 
 # --- Endurecimiento del grant (2026-11-24) --------------------------------
 # El probe viaja por HTTP plano y un AP gemelo puede falsificar el 204/302.
@@ -74,7 +81,10 @@ POLL_EXPIRY_SECONDS = 1    # sondeo dentro de la ventana de expiracion
 ALLOWED_SUBNETS_ENV = "CLUB_ALLOWED_SUBNETS"
 # 10.229/16: AP Club real (BSSID 48:4c:29:2b:3e:5f) dio DHCP 10.229.28.130
 # el 2026-11-24 16:21; sin ese rango el binding bloqueaba un grant legitimo.
-DEFAULT_ALLOWED_SUBNETS = "10.149.0.0/16,10.229.0.0/16"
+# 10.16/16: AP Club (BSSID 28:6e:da:*, portal clubwifi.totalplay.com.mx) dio
+# DHCP 10.16.185.x el 2026-12-08 19:37; sin el rango hubo ~20 min de
+# binding-mismatch seguidos (17 ciclos) sin internet.
+DEFAULT_ALLOWED_SUBNETS = "10.149.0.0/16,10.229.0.0/16,10.16.0.0/16"
 ALLOWED_OUIS_ENV = "CLUB_ALLOWED_OUIS"
 DEFAULT_ALLOWED_OUIS = "48:4C:29,94:90:10"  # Huawei TotalPlay; 96:90:10 = LAA de 94:90:10
 REQUIRE_KNOWN_OUI_ENV = "CLUB_REQUIRE_KNOWN_OUI"
@@ -327,6 +337,23 @@ def _redact_location(location):
 RECOVERED = "recovered"  # el link volvio solo, sin grant (truthy a proposito)
 
 
+class _PortalDown:
+    """Resultado del grant cuando el portal respondio 5xx.
+
+    Falsy a proposito: para todo llamador viejo sigue siendo "grant fallido";
+    los que lo reconocen (cycle) lo usan para NO re-botear el WiFi.
+    """
+
+    def __bool__(self):
+        return False
+
+    def __repr__(self):
+        return "PORTAL_DOWN"
+
+
+PORTAL_DOWN = _PortalDown()
+
+
 def grant_session(params, retries=3):
     """POST al endpoint que otorga la sesion. Devuelve True si 2xx.
 
@@ -365,6 +392,11 @@ def grant_session(params, retries=3):
         res = _grant_session_once(params)
         if res is True:
             return True
+        if res is PORTAL_DOWN:
+            # 5xx: el servidor contesto y dijo que esta mal. Reintentar a
+            # 2 Hz o re-botear el radio no lo arregla (log 2026-12-11 04:15).
+            log.warning("portal responde 5xx: no reintento ahora (backoff)")
+            return PORTAL_DOWN
         if res == "dns":
             # Sin resolucion DNS no hay link: el portal es inalcanzable y los
             # reintentos a ciegas solo retrasan la recuperacion. Esperar a que
@@ -410,7 +442,7 @@ def _wait_link(deadline, interval=0.5):
 
 
 def _grant_session_once(params):
-    """True si 2xx; "dns" si no se pudo resolver el host; False en otro fallo."""
+    """True si 2xx; "dns" sin DNS; PORTAL_DOWN si 5xx; False en otro fallo."""
     body = json.dumps(params).encode("utf-8")
     ctx = ssl.create_default_context()
     conn = None
@@ -430,6 +462,12 @@ def _grant_session_once(params):
         resp = conn.getresponse()
         status, reason = resp.status, resp.reason
         ok = 200 <= status < 300
+        if status >= 500:
+            log.info(
+                "grant POST -> HTTP %s %s params=%s",
+                status, reason, _redact_params(params),
+            )
+            return PORTAL_DOWN
         # 204/205 NO llevan cuerpo (RFC 9110 §6.4.1). El portal contesta 204
         # con `Transfer-Encoding: chunked`, que es invalido: http.client entra
         # en _read_chunked() y se queda esperando un chunk que nunca llega.
@@ -1034,7 +1072,7 @@ def bring_up_wifi():
             )
         else:
             log.info("levantando %s con 'nmcli connection up' (radio intacto)", SSID)
-        r = _run(["nmcli", "connection", "up", SSID], timeout=45)
+        r = _nmcli_connection_up()
         if r.returncode == 0 and _wait_wifi_connected(30):
             log.info("WiFi OK en %.1fs SIN rfkill", time.time() - t0)
             return True
@@ -1060,7 +1098,7 @@ def bring_up_wifi():
     if _connected_to_other_ssid():
         return False
     log.warning("radio toggle no reconectó %s; reintento connection up", SSID)
-    r = _run(["nmcli", "connection", "up", SSID], timeout=45)
+    r = _nmcli_connection_up()
     if r.returncode == 0 and _wait_wifi_connected(30):
         log.info("WiFi OK: %s", r.stdout.strip())
         return True
@@ -1069,6 +1107,27 @@ def bring_up_wifi():
         SSID, r.returncode, r.stdout.strip(), r.stderr.strip(),
     )
     return False
+
+
+def _nmcli_connection_up():
+    """`nmcli connection up SSID` acotado; nunca lanza TimeoutExpired.
+
+    Con timeout=45 y sin --wait, un AP que no responde dejaba el ciclo
+    colgado 45 s y terminaba en "ciclo exception" (log 2026-12-08 19:38,
+    19:44, 19:45, 19:46). Los `up` exitosos observados tardan 3.9-23.8 s.
+    """
+    try:
+        return _run(
+            ["nmcli", "--wait", str(NMCLI_UP_WAIT), "connection", "up", SSID],
+            timeout=NMCLI_UP_WAIT + 5,
+        )
+    except subprocess.TimeoutExpired:
+        log.warning("'nmcli connection up' excedio %d s", NMCLI_UP_WAIT + 5)
+
+        class _R:
+            returncode, stdout, stderr = None, "", "timeout"
+
+        return _R()
 
 
 def verify_online(deadline=45, interval=3.0):
@@ -1121,6 +1180,8 @@ def handle_captive(location, state):
         return False
     log.info("captive portal detectado -> otorgando sesion: %s", _redact_params(params))
     res = grant_session(params)
+    if res is PORTAL_DOWN:
+        return PORTAL_DOWN
     if not res:
         return False
     if res == RECOVERED:
@@ -1167,6 +1228,29 @@ def _grant_in_cooldown(state, escalate):
     state["last_relapse_regrant"] = now_iso()
     log.info("sesion recayo tras un grant OK; re-grant inmediato (sin esperar cooldown)")
     return False
+
+
+def _portal_backoff_active(state):
+    until = _iso_to_epoch(state.get("portal_down_until") or "")
+    return bool(until) and time.time() < until
+
+
+def _note_portal_down(state):
+    """Registra un 5xx del portal y programa el siguiente intento (exponencial)."""
+    prev = int(state.get("portal_backoff") or 0)
+    wait = min(PORTAL_BACKOFF_MAX, prev * 2) if prev else PORTAL_BACKOFF_START
+    state["portal_backoff"] = wait
+    state["portal_down_until"] = datetime.fromtimestamp(
+        time.time() + wait
+    ).astimezone().isoformat(timespec="seconds")
+    state["fail_streak"] = 0
+    log.warning("portal caido (HTTP 5xx): sin bounce; reintento en %d s", wait)
+    return "portal-down"
+
+
+def _clear_portal_down(state):
+    state.pop("portal_backoff", None)
+    state.pop("portal_down_until", None)
 
 
 def _try_grant_from_probe(state):
@@ -1260,6 +1344,13 @@ def cycle(state):
         )
         return "foreign-portal"
 
+    # Portal caido (5xx reciente): ni grant ni bounce hasta que venza la
+    # espera. El WiFi no tiene nada que arreglar y el streak no sube, asi la
+    # escalada no termina re-boteando el radio por culpa del servidor.
+    if st == "captive" and _portal_backoff_active(state):
+        log.info("portal caido (5xx); espero hasta %s", state.get("portal_down_until"))
+        return "portal-backoff"
+
     state["fail_streak"] = int(state.get("fail_streak") or 0) + 1
     streak = state["fail_streak"]
     escalate = streak >= FAIL_STREAK_ESCALATE
@@ -1290,6 +1381,9 @@ def cycle(state):
             state["last_grant_attempt"] = now_iso()
             save_state(state)
             res = handle_captive(location, state)
+            if res is PORTAL_DOWN:
+                return _note_portal_down(state)
+            _clear_portal_down(state)
             if res:
                 state["fail_streak"] = 0
                 return "recovered" if res == RECOVERED else "granted"
@@ -1325,6 +1419,9 @@ def cycle(state):
                 state["last_grant_attempt"] = now_iso()
                 save_state(state)
                 res = grant_session(cached)
+                if res is PORTAL_DOWN:
+                    return _note_portal_down(state)
+                _clear_portal_down(state)
                 if res == RECOVERED:
                     state["fail_streak"] = 0
                     return "recovered"

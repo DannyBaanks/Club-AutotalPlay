@@ -37,6 +37,7 @@ def _state_name(state):
         return "online"
     if state.get("probe") == "captive" or state.get("last_action") in (
         "granted", "granted-cached", "granted-after-bounce", "bounced", "cooldown", "bounce-cooldown",
+        "portal-down", "portal-backoff",
     ):
         return "reconnecting"
     return "offline"
@@ -215,6 +216,8 @@ _ACTION_TEXT = {
     "ssid-unknown": "no pude verificar la red WiFi",
     "other-network": "estás en otra red; no toco nada",
     "failed": "no se pudo reconectar (revisa Diagnóstico)",
+    "portal-down": "el portal de Totalplay está caído (5xx); reintento sin tocar el WiFi",
+    "portal-backoff": "el portal sigue caído; esperando para reintentar",
 }
 
 

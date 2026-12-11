@@ -86,6 +86,8 @@ def _state_name(state):
         "bounced",
         "cooldown",
         "bounce-cooldown",
+        "portal-down",
+        "portal-backoff",
     ):
         return "reconnecting"
     return "offline"

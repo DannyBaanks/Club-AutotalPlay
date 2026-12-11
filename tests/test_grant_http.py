@@ -126,9 +126,29 @@ def test_grant_remotedisconnected_es_fallo_sin_excepcion(monkeypatch):
 
 
 def test_grant_500_es_fallo(monkeypatch):
+    """5xx sigue siendo fallo (falsy), pero marcado PORTAL_DOWN."""
     _conectar(monkeypatch, _Conexion(_Respuesta(500, "Server Error")))
 
-    assert core._grant_session_once(PARAMS) is False
+    res = core._grant_session_once(PARAMS)
+    assert not res
+    assert res is core.PORTAL_DOWN
+
+
+def test_grant_504_no_reintenta(monkeypatch):
+    """Log 2026-12-11 04:15: 299 POST en 15 min contra un portal en 504."""
+    posts = {"n": 0}
+
+    def fake_conn(*a, **k):
+        posts["n"] += 1
+        return _Conexion(_Respuesta(504, "Gateway Timeout"))
+
+    monkeypatch.setattr(core.http.client, "HTTPSConnection", fake_conn)
+    monkeypatch.setattr(core, "check_params_binding", lambda p: core.BIND_OK)
+    monkeypatch.setattr(core, "verify_online", lambda **k: False)
+    monkeypatch.setattr(core.time, "sleep", lambda s: None)
+
+    assert core.grant_session(dict(PARAMS)) is core.PORTAL_DOWN
+    assert posts["n"] == 1
 
 
 # ---------------------------------------------------------------------------
