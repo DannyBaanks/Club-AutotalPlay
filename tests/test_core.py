@@ -5,6 +5,8 @@ Correr: .venv/bin/python -m pytest tests/ -v
 """
 from __future__ import annotations
 
+from subprocess import CompletedProcess, TimeoutExpired
+
 import pytest
 
 from club_autotalplay import core
@@ -296,7 +298,7 @@ def _run_ok_factory(runs):
     return fake_run
 
 
-def _hotspot_state(tmp_path, monkeypatch, content="SCENARIO=B\nAP_IF=ap0\nUP=wlo1\n"):
+def _hotspot_state(tmp_path, monkeypatch, content="SCENARIO=B\nAP_IF=ap0\nUP=wlo1\nCH=5\n"):
     st = tmp_path / "wifihost" / "state"
     st.parent.mkdir(parents=True)
     st.write_text(content)
@@ -305,6 +307,7 @@ def _hotspot_state(tmp_path, monkeypatch, content="SCENARIO=B\nAP_IF=ap0\nUP=wlo
 
 
 def test_hotspot_active_lee_state(tmp_path, monkeypatch):
+    monkeypatch.setattr(core, "IS_WINDOWS", False)
     monkeypatch.setattr(core, "HOTSPOT_STATE_PATH", str(tmp_path / "state"))
     assert core.hotspot_active() is False
     (tmp_path / "state").write_text("SCENARIO=B\nAP_IF=ap0\n")
@@ -313,20 +316,35 @@ def test_hotspot_active_lee_state(tmp_path, monkeypatch):
     assert core.hotspot_active() is False
 
 
-def test_interlock_activo_no_apaga_radio(monkeypatch, tmp_path):
-    """Con hotspot activo e interlock on: connection up, nunca radio off."""
+@pytest.mark.parametrize("rc", [0, 3, 4, None])
+def test_interlock_activo_no_apaga_radio(monkeypatch, tmp_path, rc):
+    """Canal 5 aunque el 36 sea mas fuerte; ni fallo ni timeout apagan el AP."""
     monkeypatch.setattr(core, "IS_WINDOWS", False)
     monkeypatch.setattr(core, "current_ssid", lambda: core.SSID)
     monkeypatch.setattr(core, "wifi_connected", lambda: True)
     _hotspot_state(tmp_path, monkeypatch)
-    monkeypatch.delenv(core.INTERLOCK_ENV, raising=False)  # default: activo
-    runs = []
-    monkeypatch.setattr(core, "_run", _run_ok_factory(runs))
-    monkeypatch.setattr(core.time, "sleep", lambda s: None)
+    calls = []
 
-    assert core.bring_up_wifi() is True
-    assert ["nmcli", "--wait", str(core.NMCLI_UP_WAIT), "connection", "up", core.SSID] in runs
-    assert ["nmcli", "radio", "wifi", "off"] not in runs
+    def run(cmd, timeout=15):
+        if "list" in cmd:
+            assert cmd[-4:] == ["ifname", "wlo1", "--rescan", "no"]
+            return CompletedProcess(cmd, 0, (
+                f"36:95:48:4C:29:11:22:33:{core.SSID}\n"
+                f"5:90:48:4C:29:11:22:34:{core.SSID}:otro\n"
+                f"5:31:48:4C:29:11:22:35:{core.SSID}\n"
+                f"5:58:48:4C:29:11:22:36:{core.SSID}\n"
+            ))
+        if "GENERAL.STATE" in cmd:
+            return CompletedProcess(cmd, 0, "100 (conectado)\n")
+        calls.append(cmd)
+        if rc is None:
+            raise TimeoutExpired(cmd, timeout)
+        return CompletedProcess(cmd, rc, "", "")
+
+    monkeypatch.setattr(core, "_run", run)
+    assert core.bring_up_wifi() is (rc == 0)
+    assert calls == [["nmcli", "--wait", str(core.NMCLI_UP_WAIT), "connection",
+                      "up", core.SSID, "ifname", "wlo1", "ap", "48:4C:29:11:22:36"]]
 
 
 def test_interlock_kill_switch_usa_radio(monkeypatch, tmp_path):
@@ -360,30 +378,92 @@ def test_sin_hotspot_tambien_prefiere_connection_up(monkeypatch, tmp_path):
     assert ["nmcli", "radio", "wifi", "off"] not in runs
 
 
-def test_interlock_fallback_a_radio_si_connection_up_falla(monkeypatch, tmp_path):
-    """Si la via suave falla, cae al bounce de radio: nunca sin internet."""
+@pytest.mark.parametrize("nm_state", [40, 50, 70, 90, None])
+def test_interlock_no_interrumpe_activacion(monkeypatch, tmp_path, nm_state):
     monkeypatch.setattr(core, "IS_WINDOWS", False)
-    monkeypatch.setattr(core, "current_ssid", lambda: core.SSID)
     _hotspot_state(tmp_path, monkeypatch)
-    monkeypatch.delenv(core.INTERLOCK_ENV, raising=False)
-    runs = []
-
-    def fake_run(cmd, timeout=15):
-        runs.append(cmd)
-        class R:
-            pass
-        r = R()
-        r.returncode = 1 if cmd[:2] == ["nmcli", "connection"] else 0
-        r.stdout, r.stderr = "", "falla simulada"
-        return r
-
-    monkeypatch.setattr(core, "_run", fake_run)
-    monkeypatch.setattr(core, "_wait_wifi_connected", lambda deadline: False)
-    monkeypatch.setattr(core.time, "sleep", lambda s: None)
-
+    monkeypatch.setattr(core, "current_ssid", lambda: core.SSID)
+    monkeypatch.setattr(core, "_same_channel_ap", lambda *_: "48:4C:29:11:22:33")
+    monkeypatch.setattr(core, "_nm_device_state", lambda dev: nm_state)
+    monkeypatch.setattr(core, "_run", lambda *_a, **_kw: pytest.fail("no tocar NM"))
+    monkeypatch.setattr(core, "probe", lambda: ("down", None))
+    state = _fresh_state()
+    assert core.cycle(state) == "hotspot-wait"
+    assert not state["last_bounce"]
     assert core.bring_up_wifi() is False
-    assert ["nmcli", "--wait", str(core.NMCLI_UP_WAIT), "connection", "up", core.SSID] in runs   # suave, primero
-    assert ["nmcli", "radio", "wifi", "off"] in runs          # ultimo recurso
+
+
+def test_interlock_cambio_de_canal(monkeypatch, tmp_path):
+    monkeypatch.setattr(core, "IS_WINDOWS", False)
+    _hotspot_state(tmp_path, monkeypatch)
+    monkeypatch.setattr(core, "current_ssid", lambda: "")
+    def run(cmd, timeout=15):
+        assert "list" in cmd
+        return CompletedProcess(cmd, 0, f"6:80:48:4C:29:11:22:33:{core.SSID}\n")
+    monkeypatch.setattr(core, "_run", run)
+    assert not core.bring_up_wifi()
+
+
+def test_interlock_ap_aparece_durante_up(monkeypatch):
+    monkeypatch.setattr(core, "IS_WINDOWS", False)
+    monkeypatch.setattr(core, "current_ssid", lambda: "")
+    def run(cmd, timeout=15):
+        assert "up" in cmd
+        from pathlib import Path
+        Path(core.HOTSPOT_AP_PATH).mkdir()
+        return CompletedProcess(cmd, 4, "", "")
+    monkeypatch.setattr(core, "_run", run)
+    assert not core.bring_up_wifi()
+
+
+@pytest.mark.parametrize("st,streak", [("down", 0), ("captive", 6), ("down", 6)])
+def test_interlock_evita_reactivacion_innecesaria(monkeypatch, tmp_path, st, streak):
+    monkeypatch.setattr(core, "IS_WINDOWS", False)
+    _hotspot_state(tmp_path, monkeypatch)
+    monkeypatch.setattr(core, "current_ssid", lambda: core.SSID)
+    monkeypatch.setattr(core, "wifi_connected", lambda: True)
+    monkeypatch.setattr(core, "_nm_device_state", lambda dev: 100)
+    monkeypatch.setattr(core, "probe", lambda: (st, CAPTIVE_LOC if st == "captive" else None))
+    monkeypatch.setattr(core, "bring_up_wifi", lambda: pytest.fail("no reactivar"))
+    monkeypatch.setattr(core, "grant_session", lambda *_: pytest.fail("en cooldown"))
+    state = _fresh_state(fail_streak=streak, last_grant_attempt=core.now_iso(),
+                         last_bounce=core.now_iso(), last_portal_params=dict(PORTAL_PARAMS))
+    assert core.cycle(state) == ("bounce-cooldown" if st == "down" and streak else "hotspot-wait")
+
+
+def test_interlock_ignora_interfaz_ap(monkeypatch, tmp_path):
+    monkeypatch.setattr(core, "IS_WINDOWS", False)
+    monkeypatch.setattr(core, "_run", lambda cmd: CompletedProcess(
+        cmd, 0, "ap0:wifi:unmanaged\nwlo1:wifi:disconnected\n"))
+    assert core.wifi_device() == "wlo1"
+    monkeypatch.setattr(core, "DEV", "ap0")
+    _hotspot_state(tmp_path, monkeypatch)
+    assert core.wifi_device() == "wlo1"
+
+
+@pytest.mark.parametrize("code,expected", [(30, ""), (50, None), (100, None)])
+def test_perfil_vacio_radio_activo(monkeypatch, code, expected):
+    monkeypatch.setattr(core, "IS_WINDOWS", False)
+    monkeypatch.setattr(core, "DEV", "wlo1")
+    def run(cmd, timeout=15):
+        out = {"GENERAL.CONNECTION": "GENERAL.CONNECTION:\n",
+               "radio": "enabled\n", "GENERAL.STATE": f"{code} (estado)\n"}
+        return CompletedProcess(cmd, 0, next(v for k, v in out.items() if k in cmd))
+    monkeypatch.setattr(core, "_run", run)
+    assert core.current_ssid() == expected
+
+
+def test_5xx_tras_reconexion_detiene_el_bucle(monkeypatch):
+    monkeypatch.setattr(core, "current_ssid", lambda: core.SSID)
+    monkeypatch.setattr(core, "wifi_connected", lambda: False)
+    probes = iter([("down", None), ("captive", CAPTIVE_LOC)])
+    monkeypatch.setattr(core, "probe", lambda: next(probes))
+    monkeypatch.setattr(core, "bring_up_wifi", lambda: True)
+    monkeypatch.setattr(core.time, "sleep", lambda _: None)
+    monkeypatch.setattr(core, "grant_session", lambda p: core.PORTAL_DOWN)
+    state = _fresh_state()
+    assert core.cycle(state) == "portal-down"
+    assert core._portal_backoff_active(state)
 
 
 def test_bring_up_wifi_respeta_cambio_manual_a_otra_red(monkeypatch):

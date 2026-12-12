@@ -25,6 +25,7 @@ def _rutas_aisladas(tmp_path, monkeypatch):
     # bring_up_wifi verian hotspot_active()=True y el interlock cambiaria el
     # camino esperado. Apuntamos a una ruta inexistente: sin hotspot.
     monkeypatch.setattr(core, "HOTSPOT_STATE_PATH", str(tmp_path / "no-hotspot" / "state"))
+    monkeypatch.setattr(core, "HOTSPOT_AP_PATH", str(tmp_path / "ap0"))
     monkeypatch.delenv(core.INTERLOCK_ENV, raising=False)
     logger = logging.getLogger("club_autotalplay")
     previos = list(logger.handlers)

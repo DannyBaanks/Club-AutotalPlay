@@ -102,10 +102,11 @@ STATE_PATH = os.path.join(STATE_DIR, "state.json")
 # Si hay un AP propio corriendo sobre el MISMO phy (wifihost deja su estado en
 # /run/wifihost/state), `nmcli radio wifi off` es un rfkill del phy COMPLETO:
 # tumba el uplink y el AP a la vez (el telefono pierde WiFi ~10-15 s por bounce).
-# Con el interlock activo el bounce de radio pasa a ser ULTIMO recurso: primero
-# se intenta `nmcli connection up`, que no apaga el radio.
+# AP+STA de un solo canal: incluso reactivar el perfil sin rfkill desconecta
+# la STA y puede hacer que el driver rechace la nueva frecuencia.
 # Kill-switch sin revertir: CLUB_AUTOTALPLAY_INTERLOCK=0
 HOTSPOT_STATE_PATH = "/run/wifihost/state"
+HOTSPOT_AP_PATH = "/sys/class/net/ap0"
 INTERLOCK_ENV = "CLUB_AUTOTALPLAY_INTERLOCK"
 
 log = logging.getLogger("club_autotalplay")
@@ -570,7 +571,11 @@ def wifi_device():
     global DEV
     if IS_WINDOWS:
         return None
-    if DEV:
+    # No cachear la interfaz AP (unmanaged) al arrancar sin enlace.
+    hotspot = _hotspot_state()
+    if hotspot and hotspot.get("SCENARIO") == "B" and hotspot.get("UP"):
+        return hotspot["UP"]
+    if DEV and DEV != "ap0":
         return DEV
     try:
         out = _run(["nmcli", "-t", "-f", "DEVICE,TYPE,STATE", "device", "status"]).stdout
@@ -579,6 +584,8 @@ def wifi_device():
             parts = line.split(":")
             if len(parts) >= 3 and parts[1].strip() == "wifi":
                 dev, state = parts[0].strip(), parts[2].strip()
+                if dev == "ap0" or state == "unmanaged":
+                    continue
                 wifi_devs.append((dev, state))
                 if state == "connected":
                     DEV = dev
@@ -628,13 +635,18 @@ def wifi_connected():
         out = _windows_wlan_show()
         return bool(out is not None and SSID in out)
     dev = wifi_device()
-    if not dev:
-        return False
+    return bool(dev) and _nm_device_state(dev) == 100
+
+
+def _nm_device_state(dev):
+    """Codigo numerico de NetworkManager, independiente del idioma."""
     try:
-        out = _run(["nmcli", "-t", "-f", "GENERAL.STATE", "dev", "show", dev]).stdout
-        return "100" in out  # 100 (connected)
-    except Exception:
-        return False
+        r = _run(["nmcli", "-g", "GENERAL.STATE", "dev", "show", dev], timeout=5)
+        if r.returncode == 0:
+            return int(r.stdout.split()[0])
+    except (OSError, subprocess.TimeoutExpired, ValueError, IndexError):
+        pass
+    return None
 
 
 def _wifi_radio_is_disabled():
@@ -687,7 +699,9 @@ def current_ssid():
     if profile == "--":
         return ""  # sin conexion activa
     if not profile:
-        return "" if _wifi_radio_is_disabled() else None
+        # En modo terse NM tambien imprime GENERAL.CONNECTION: sin "--".
+        # Solo tratarlo como libre si NM confirma DISCONNECTED (30).
+        return "" if _wifi_radio_is_disabled() or _nm_device_state(dev) == 30 else None
     # el perfil puede estar renombrado: pedir el SSID que tiene configurado
     try:
         r = _run(["nmcli", "-g", "802-11-wireless.ssid", "connection", "show", profile])
@@ -816,7 +830,8 @@ def current_bssid():
         log.debug("iw link fallo: %s", e)
     try:
         out = _run(
-            ["nmcli", "-t", "-f", "IN-USE,BSSID", "dev", "wifi", "list"], timeout=10
+            ["nmcli", "-t", "-f", "IN-USE,BSSID", "dev", "wifi", "list",
+             "ifname", dev, "--rescan", "no"], timeout=10
         ).stdout
         for line in out.splitlines():
             if line.startswith("*"):
@@ -996,19 +1011,48 @@ def interlock_enabled():
     return os.environ.get(INTERLOCK_ENV, "1") != "0"
 
 
-def hotspot_active():
-    """True si wifihost tiene un AP activo en esta maquina.
-
-    El estado vive en /run (tmpfs): sin hotspot, o con wifihost detenido, el
-    fichero no existe y el interlock no aplica (comportamiento historico).
-    """
+def _hotspot_state():
+    """Estado de wifihost. Durante arranque/reparacion ap0 puede preceder al fichero."""
+    if IS_WINDOWS:
+        return None
     try:
-        if not os.path.exists(HOTSPOT_STATE_PATH):
-            return False
-        with open(HOTSPOT_STATE_PATH, "r", encoding="utf-8") as f:
-            return "AP_IF=" in f.read()
+        with open(HOTSPOT_STATE_PATH, encoding="utf-8", errors="replace") as f:
+            fields = dict(line.rstrip("\n").split("=", 1) for line in f if "=" in line)
+        if fields.get("AP_IF"):
+            return fields
+    except FileNotFoundError:
+        pass
     except OSError:
-        return False
+        return {"AP_IF": "unknown"}
+    return {"AP_IF": "ap0"} if os.path.exists(HOTSPOT_AP_PATH) else None
+
+
+def hotspot_active():
+    return _hotspot_state() is not None
+
+
+def _same_channel_ap(dev, channel):
+    """Mejor Club en el canal del AP, sin forzar escaneo ni fijar el perfil."""
+    try:
+        r = _run(["nmcli", "-t", "-e", "no", "-f", "CHAN,SIGNAL,BSSID,SSID",
+                  "dev", "wifi", "list", "ifname", dev, "--rescan", "no"], timeout=5)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if r.returncode:
+        return None
+    candidates = []
+    for row in r.stdout.splitlines():
+        # Sin escapes: seis octetos del BSSID y el SSID completo al final.
+        cols = row.split(":", 8)
+        if len(cols) != 9 or cols[0] != channel or cols[-1] != SSID:
+            continue
+        mac = ":".join(cols[2:8])
+        if not _BSSID_RE.fullmatch(mac) or not re.fullmatch(r"[0-9]{1,3}", cols[1]):
+            continue
+        if _require_known_oui() and not _oui_allowed(mac):
+            continue
+        candidates.append((int(cols[1]), mac))
+    return max(candidates)[1] if candidates else None
 
 
 def _wait_wifi_connected(deadline):
@@ -1062,17 +1106,28 @@ def bring_up_wifi():
     # preservar un hotspot propio, evita que NetworkManager auto-conecte otro
     # perfil conocido al volver el rfkill (observado con DANNY 9882/TP-Link).
     # La unica excepcion es el kill-switch explicito del interlock con hotspot.
-    hotspot = hotspot_active()
-    if interlock_enabled() or not hotspot:
+    info = _hotspot_state()
+    if interlock_enabled() or not info:
         t0 = time.time()
-        if hotspot:
-            log.info(
-                "interlock: hotspot activo (%s); pruebo 'connection up' sin apagar el radio",
-                HOTSPOT_STATE_PATH,
-            )
+        if info:
+            dev, ch = info.get("UP"), info.get("CH")
+            if info.get("SCENARIO") != "B" or not dev or not ch or dev == info.get("AP_IF"):
+                log.warning("wifihost: sin uplink WiFi confirmado; conservo el AP")
+                return False
+            target = _same_channel_ap(dev, ch)
+            if not target:
+                log.warning("wifihost: sin Club visible en canal %s; conservo el AP", ch)
+                return False
+            # NetworkManager pudo iniciar otra conexion durante la consulta.
+            if (_nm_device_state(dev) not in (30, 100) or _connected_to_other_ssid()
+                    or _hotspot_state() != info):
+                log.info("wifihost: enlace en transicion; no interrumpo NetworkManager")
+                return False
+            log.info("wifihost: reconecto %s en canal %s sin apagar el radio", dev, ch)
+            r = _nmcli_connection_up("ifname", dev, "ap", target)
         else:
-            log.info("levantando %s con 'nmcli connection up' (radio intacto)", SSID)
-        r = _nmcli_connection_up()
+            log.info("levantando %s con 'connection up' (radio intacto)", SSID)
+            r = _nmcli_connection_up()
         if r.returncode == 0 and _wait_wifi_connected(30):
             log.info("WiFi OK en %.1fs SIN rfkill", time.time() - t0)
             return True
@@ -1081,8 +1136,10 @@ def bring_up_wifi():
         # contra esa decision con un rfkill ni con otra activacion.
         if _connected_to_other_ssid():
             return False
-        if hotspot:
-            log.warning("interlock: ULTIMO recurso: bounce de radio (el hotspot se caera)")
+        # Un hotspot que aparecio durante el up tambien esta protegido.
+        if interlock_enabled() and (info or hotspot_active()):
+            log.warning("wifihost: reconexion fallida; conservo el radio")
+            return False
     # Toggle de radio como ULTIMO recurso. `connection up` puede fallar cuando
     # el AP no aparece en el escaneo; el toggle fuerza una asociacion nueva.
     t0 = time.time()
@@ -1095,7 +1152,7 @@ def bring_up_wifi():
         return True
     # Si NM eligio otra red al volver el radio, respetarla. Si siguio sin red,
     # un ultimo `connection up` dirigido evita esperar al autoconnect.
-    if _connected_to_other_ssid():
+    if _connected_to_other_ssid() or (interlock_enabled() and hotspot_active()):
         return False
     log.warning("radio toggle no reconectó %s; reintento connection up", SSID)
     r = _nmcli_connection_up()
@@ -1109,7 +1166,7 @@ def bring_up_wifi():
     return False
 
 
-def _nmcli_connection_up():
+def _nmcli_connection_up(*target):
     """`nmcli connection up SSID` acotado; nunca lanza TimeoutExpired.
 
     Con timeout=45 y sin --wait, un AP que no responde dejaba el ciclo
@@ -1118,7 +1175,7 @@ def _nmcli_connection_up():
     """
     try:
         return _run(
-            ["nmcli", "--wait", str(NMCLI_UP_WAIT), "connection", "up", SSID],
+            ["nmcli", "--wait", str(NMCLI_UP_WAIT), "connection", "up", SSID, *target],
             timeout=NMCLI_UP_WAIT + 5,
         )
     except subprocess.TimeoutExpired:
@@ -1264,12 +1321,12 @@ def _try_grant_from_probe(state):
         return True
     if st == "captive":
         p = parse_portal_params(loc)
-        if (
-            p
-            and check_params_binding(p) == BIND_OK
-            and grant_session(p)
-            and verify_online(deadline=20)
-        ):
+        if not p or check_params_binding(p) != BIND_OK:
+            return False
+        result = grant_session(p)
+        if result is PORTAL_DOWN:
+            return PORTAL_DOWN
+        if result and verify_online(deadline=20):
             state["last_grant_ok"] = now_iso()
             state["last_portal_params"] = p  # cache p/ grant sin bounce
             log.info("SESION OTORGADA")
@@ -1347,17 +1404,32 @@ def cycle(state):
     # Portal caido (5xx reciente): ni grant ni bounce hasta que venza la
     # espera. El WiFi no tiene nada que arreglar y el streak no sube, asi la
     # escalada no termina re-boteando el radio por culpa del servidor.
-    if st == "captive" and _portal_backoff_active(state):
+    if _portal_backoff_active(state) and (st == "captive" or wifi_connected()):
         log.info("portal caido (5xx); espero hasta %s", state.get("portal_down_until"))
         return "portal-backoff"
 
     state["fail_streak"] = int(state.get("fail_streak") or 0) + 1
     streak = state["fail_streak"]
-    escalate = streak >= FAIL_STREAK_ESCALATE
+    protected = interlock_enabled() and hotspot_active()
+    # La escalada nunca debe saltarse los cooldowns con AP compartido.
+    escalate = not protected and streak >= FAIL_STREAK_ESCALATE
     log.warning(
         "probe=%s location=%s fail_streak=%d%s",
         st, _redact_location(location), streak, " ESCALANDO (reinicio total)" if escalate else "",
     )
+
+    # Un fallo aislado de DNS/sondeo no justifica cortar la STA, ni
+    # esperar varios timeouts con datos viejos mientras NM hace roaming.
+    if protected and st == "down":
+        dev = wifi_device()
+        nm_state = _nm_device_state(dev) if dev else None
+        if nm_state not in (30, 100):
+            log.info("wifihost: espero a NetworkManager (estado %s)", nm_state)
+            state["fail_streak"] = 0
+            return "hotspot-wait"
+        if streak == 1 and nm_state == 100:
+            log.info("wifihost: primer fallo con enlace activo; espero otro sondeo")
+            return "hotspot-wait"
 
     if st == "captive":
         # Cache de params ANTES del cooldown/grant: la URL del redirect trae
@@ -1389,8 +1461,10 @@ def cycle(state):
                 return "recovered" if res == RECOVERED else "granted"
             # grant fallo -> cae al re-botear abajo (no nos quedamos esperando)
         else:
-            log.info("cooldown de grant activo (%s); sin grant, pruebo bounce", last)
-        # grant no disponible o fallo -> cae al bounce YA (sin return precoz)
+            log.info("cooldown de grant activo (%s)", last)
+        # El portal responde: reiniciar la STA solo corta el uplink compartido.
+        if protected and wifi_connected():
+            return "hotspot-wait"
 
     elif st == "down" and wifi_connected():
         # "down" con el WiFi ASOCIADO: casi siempre es la sesion del portal
@@ -1438,7 +1512,7 @@ def cycle(state):
     # "down" o grant fallido: quizas el WiFi se cayo. Re-botear con cooldown.
     if not wifi_connected():
         log.warning("WiFi no conectado (ssid=%r)", current_ssid())
-    elif probe()[0] == "online":
+    elif (recheck := probe()[0]) == "online":
         # Ultima oportunidad barata ANTES de apagar el radio: si mientras
         # tanto NM re-asocio (roaming) o el grant tardo en surtir efecto,
         # el probe ya da 204 y el bounce solo cortaria la conexion.
@@ -1448,6 +1522,9 @@ def cycle(state):
         attempted = state.get("last_grant_attempt", "") != cycle_started_attempt
         log.info("restaurado sin bounce (re-probe previo al radio)")
         return "granted" if attempted else "recovered"
+    elif protected and recheck == "captive":
+        # El portal reaparecio durante la espera. Recoger el redirect fresco.
+        return "hotspot-wait"
     last_bounce = state.get("last_bounce", "")
     can_bounce = escalate or not (last_bounce and (time.time() - _iso_to_epoch(last_bounce)) < WIFI_RETRY_SECONDS)
     if not can_bounce:
@@ -1469,7 +1546,12 @@ def cycle(state):
                     cur, SSID,
                 )
                 return "other-network"
-            if _try_grant_from_probe(state):
+            if _portal_backoff_active(state):
+                return "portal-backoff"
+            result = _try_grant_from_probe(state)
+            if result is PORTAL_DOWN:
+                return _note_portal_down(state)
+            if result:
                 state["fail_streak"] = 0
                 log.info("internet restaurado tras reconexion de WiFi")
                 return "bounced"
@@ -1479,6 +1561,8 @@ def cycle(state):
         state["fail_streak"] = 0
         log.warning("recuperacion cancelada: el WiFi esta en otra red (%r)", cur)
         return "other-network"
+    if protected and hotspot_active():
+        return "hotspot-wait"
     return "failed"
 
 

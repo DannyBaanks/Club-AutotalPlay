@@ -124,6 +124,21 @@ journalctl --user -u club-autotalplay -f     # logs en vivo
 ./Club-AutotalPlay-x86_64.AppImage gui --diag    # panel + diagnostico
 ```
 
+### Si compartes Internet con WiFiHost
+
+En una tarjeta que solo admite un canal simultáneo, el hotspot y Club tienen
+que estar en el mismo canal. Mientras WiFiHost esté activo, AutoTotalplay
+espera si NetworkManager ya está conectando. Si hace falta reconectar, busca
+la señal de Club más fuerte en el canal compartido. Esa elección vale para
+un intento y deja intacto el perfil guardado.
+
+Si ves **hotspot-wait**, el servicio conserva la radio encendida y sigue
+comprobando la conexión. Si el registro dice **sin Club visible en canal**
+durante varios ciclos, Club pudo cambiar de canal. Para volver a compartir,
+detén WiFiHost con `sudo wifihost stop`, espera a que Club recupere Internet
+y ejecuta `sudo wifihost start`. Los equipos conectados al hotspot perderán
+WiFi durante ese intervalo.
+
 ### Archivos (Linux)
 
 | Qué | Dónde |
