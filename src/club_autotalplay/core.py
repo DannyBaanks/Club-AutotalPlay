@@ -1055,14 +1055,74 @@ def _same_channel_ap(dev, channel):
     return max(candidates)[1] if candidates else None
 
 
-def _activate_shared_wifi(info, target):
+def _unassociated_club(dev):
+    """Identifica un intento de Club sin asociación física, incluso con NM en 100."""
+    try:
+        link = _run(["iw", "dev", dev, "link"], timeout=2)
+        if link.returncode or link.stdout.strip() != "Not connected.":
+            return None
+        r = _run(["nmcli", "-g", "GENERAL.STATE,GENERAL.CON-PATH",
+                  "device", "show", dev], timeout=3)
+        if r.returncode:
+            return None
+        code, path = r.stdout.splitlines()
+        if (code.split()[0] in ("50", "100")
+                and re.fullmatch(r"/org/freedesktop/NetworkManager/ActiveConnection/[0-9]+", path)
+                and current_ssid() == SSID):
+            return path
+    except (OSError, subprocess.TimeoutExpired, ValueError, IndexError):
+        pass
+    return None
+
+
+def _shared_link_wait(state):
+    """Espera el roaming breve. Acota la espera si NM insiste en otro canal."""
+    pending = state.pop("hotspot_pending", {})
+    info = _hotspot_state() if interlock_enabled() else None
+    if not info or info.get("SCENARIO") != "B":
+        return False
+    dev, ch = info.get("UP"), info.get("CH")
+    if not dev or not ch or dev == info.get("AP_IF"):
+        return False
+    path = _unassociated_club(dev)
+    if not path:
+        return False
+
+    # 00:31:16: NM seguía en 100 tras perder el enlace, luego en 50.
+    # Una nueva activación, cambio manual o vuelta del enlace cancela la espera.
+    key = [dev, ch, path]
+    now = time.time()
+    if pending.get("key") != key or not 0 <= now - pending.get("since", 0) <= 60:
+        pending = {"key": key, "since": now}
+        log.info("wifihost: Club sin asociacion; doy margen a NetworkManager")
+    state["hotspot_pending"] = pending
+    if now - pending["since"] < 10:
+        return True
+    last = _iso_to_epoch(state.get("last_bounce") or "")
+    if 0 <= now - last < WIFI_RETRY_SECONDS:
+        return True
+    target = _same_channel_ap(dev, ch)
+    if not target:
+        log.info("wifihost: sin Club visible en canal %s; conservo el AP", ch)
+        return True
+    state.pop("hotspot_pending")
+    state["last_bounce"] = now_iso()
+    save_state(state)
+    log.info("wifihost: Club sigue sin asociacion; intento perfil temporal en canal %s", ch)
+    return not _activate_shared_wifi(info, target, stalled_path=path)
+
+
+def _activate_shared_wifi(info, target, *, stalled_path=None):
     from . import nm_channel
 
     dev = info["UP"]
 
     def still_safe():
-        return (_hotspot_state() == info and not _connected_to_other_ssid()
-                and _nm_device_state(dev) in (30, 100))
+        if _hotspot_state() != info:
+            return False
+        if stalled_path:
+            return _unassociated_club(dev) == stalled_path
+        return not _connected_to_other_ssid() and _nm_device_state(dev) in (30, 100)
 
     try:
         result = _run(["nmcli", "-g", "connection.uuid", "connection", "show", "id", SSID],
@@ -1359,7 +1419,12 @@ def _try_grant_from_probe(state):
 def cycle(state):
     """Un ciclo completo del watchdog. Devuelve accion tomada."""
     cycle_started_attempt = state.get("last_grant_attempt", "")
+    if _shared_link_wait(state):
+        state["probe"] = "down"
+        state["fail_streak"] = 0
+        return "hotspot-wait"
     st, location = probe()
+    state["probe"] = st
 
     # BSSID: filtro de anomalia, NO autenticacion. Se evalua en TODOS los
     # estados (tambien online): un AP gemelo puede dar internet sin portal.
@@ -1546,6 +1611,7 @@ def cycle(state):
         return "granted" if attempted else "recovered"
     elif protected and recheck == "captive":
         # El portal reaparecio durante la espera. Recoger el redirect fresco.
+        state["probe"] = recheck
         return "hotspot-wait"
     last_bounce = state.get("last_bounce", "")
     can_bounce = escalate or not (last_bounce and (time.time() - _iso_to_epoch(last_bounce)) < WIFI_RETRY_SECONDS)

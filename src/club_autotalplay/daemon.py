@@ -190,6 +190,10 @@ def _refresh_state(state, action):
     if action in _ONLINE_ACTIONS:
         # el ciclo ya verifico online (verify_online o probe==online)
         st = "online"
+    elif action == "hotspot-wait":
+        # El ciclo ya conoce el resultado. Repetir DNS sin enlace puede
+        # costar 10 s y perder la ventana entre dos activaciones de NM.
+        st = state["probe"]
     else:
         st, _ = core.probe()
     if action in _RESTORED_ACTIONS:

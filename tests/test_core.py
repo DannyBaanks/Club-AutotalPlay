@@ -392,6 +392,7 @@ def test_interlock_no_interrumpe_activacion(monkeypatch, tmp_path, nm_state):
     monkeypatch.setattr(core, "current_ssid", lambda: core.SSID)
     monkeypatch.setattr(core, "_same_channel_ap", lambda *_: "48:4C:29:11:22:33")
     monkeypatch.setattr(core, "_nm_device_state", lambda dev: nm_state)
+    monkeypatch.setattr(core, "_unassociated_club", lambda dev: None)
     monkeypatch.setattr(core, "_run", lambda *_a, **_kw: pytest.fail("no tocar NM"))
     monkeypatch.setattr(core, "probe", lambda: ("down", None))
     state = _fresh_state()
@@ -429,6 +430,7 @@ def test_interlock_evita_reactivacion_innecesaria(monkeypatch, tmp_path, st, str
     _hotspot_state(tmp_path, monkeypatch)
     monkeypatch.setattr(core, "current_ssid", lambda: core.SSID)
     monkeypatch.setattr(core, "wifi_connected", lambda: True)
+    monkeypatch.setattr(core, "_unassociated_club", lambda dev: None)
     monkeypatch.setattr(core, "_nm_device_state", lambda dev: 100)
     monkeypatch.setattr(core, "probe", lambda: (st, CAPTIVE_LOC if st == "captive" else None))
     monkeypatch.setattr(core, "bring_up_wifi", lambda: pytest.fail("no reactivar"))
@@ -1617,3 +1619,87 @@ def test_nmcli_up_timeout_no_lanza(monkeypatch):
     monkeypatch.setattr(core, "_run", boom)
     r = core._nmcli_connection_up()
     assert r.returncode != 0
+
+
+@pytest.mark.parametrize("code", [50, 100])
+def test_club_sin_enlace_recupera_sin_esperar_dns(monkeypatch, tmp_path, code):
+    """Reproduce las 00:31. NM conserva perfil de Club pero iw ya no ve enlace."""
+    from club_autotalplay import daemon, nm_channel
+
+    monkeypatch.setattr(core, "IS_WINDOWS", False)
+    _hotspot_state(tmp_path, monkeypatch)
+    clock = [1000000.0]
+    monkeypatch.setattr(core.time, "time", lambda: clock[0])
+    monkeypatch.setattr(core, "current_ssid", lambda: core.SSID)
+    mac = "48:4C:29:11:22:36"
+    activated = []
+
+    def read(cmd, timeout=15):
+        if cmd == ["iw", "dev", "wlo1", "link"]:
+            out = "Not connected.\n"
+        elif "GENERAL.STATE,GENERAL.CON-PATH" in cmd:
+            out = f"{code} (config)\n/org/freedesktop/NetworkManager/ActiveConnection/9\n"
+        elif "GENERAL.STATE" in cmd:
+            out = f"{100 if activated else code} (state)\n"
+        elif "list" in cmd:
+            out = f"36:88:48:4C:29:11:22:33:{core.SSID}\n5:52:{mac}:{core.SSID}\n"
+        else:
+            assert "connection.uuid" in cmd
+            out = "original\n"
+        return CompletedProcess(cmd, 0, out, "")
+
+    def activate(uid, ssid, dev, channel, target, still_safe, timeout):
+        assert still_safe()
+        activated.append((dev, channel, target))
+        return True
+
+    monkeypatch.setattr(core, "_run", read)
+    monkeypatch.setattr(nm_channel, "activate", activate)
+    monkeypatch.setattr(core, "current_bssid", lambda: mac.lower() if activated else None)
+    monkeypatch.setattr(core, "probe", lambda: ("online", None) if activated
+                        else pytest.fail("no repetir DNS con la STA sin asociar"))
+    for _ in range(2):
+        assert daemon.run_once() == "hotspot-wait"
+        assert core.load_state()["probe"] == "down"
+        assert not activated
+        clock[0] += 5
+    assert daemon.run_once() == "online"
+    assert activated == [("wlo1", "5", mac)]
+    assert "hotspot_pending" not in core.load_state()
+
+
+@pytest.mark.parametrize("change", ["otra-red", "dhcp", "asociado", "otro-intento", "sin-iw"])
+def test_espera_cancelada_si_cambia_el_enlace(monkeypatch, tmp_path, change):
+    from club_autotalplay import nm_channel
+    monkeypatch.setattr(core, "IS_WINDOWS", False)
+    _hotspot_state(tmp_path, monkeypatch)
+    changed = [False]
+    monkeypatch.setattr(core, "current_ssid", lambda: "TP-Link" if changed[0] and
+                        change == "otra-red" else core.SSID)
+    monkeypatch.setattr(core, "_same_channel_ap", lambda *_: "48:4C:29:11:22:36")
+
+    def read(cmd, timeout=15):
+        if cmd[0] == "iw":
+            if changed[0] and change == "sin-iw":
+                raise TimeoutExpired(cmd, timeout)
+            return CompletedProcess(cmd, 0, "Connected to AP" if changed[0] and
+                                    change == "asociado" else "Not connected.")
+        if "connection.uuid" in cmd:
+            return CompletedProcess(cmd, 0, "original")
+        assert "GENERAL.STATE,GENERAL.CON-PATH" in cmd
+        code = 70 if changed[0] and change == "dhcp" else 50
+        idx = 10 if changed[0] and change == "otro-intento" else 9
+        return CompletedProcess(cmd, 0, f"{code}\n/org/freedesktop/NetworkManager/ActiveConnection/{idx}")
+
+    def activate(uid, ssid, dev, channel, target, still_safe, timeout):
+        changed[0] = True
+        assert not still_safe()
+        return False
+
+    monkeypatch.setattr(core, "_run", read)
+    monkeypatch.setattr(nm_channel, "activate", activate)
+    state = _fresh_state()
+    assert core._shared_link_wait(state)
+    state["hotspot_pending"]["since"] -= 11
+    assert core._shared_link_wait(state)
+    assert changed[0]

@@ -128,7 +128,10 @@ journalctl --user -u club-autotalplay -f     # logs en vivo
 
 En una tarjeta que solo admite un canal simultáneo, el hotspot y Club tienen
 que estar en el mismo canal. Mientras WiFiHost esté activo, AutoTotalplay
-espera si NetworkManager ya está conectando. Si hace falta reconectar, busca
+deja que NetworkManager intente reconectar. Si el mismo intento de Club
+lleva al menos 10 segundos sin enlace WiFi, comprueba de nuevo la red y el
+canal antes de intervenir. Si cambias de red o ya está obteniendo una
+dirección IP, deja que termine. Cuando necesita reconectar, busca
 la señal de Club más fuerte en el canal compartido. Para evitar saltos a
 otra frecuencia, NetworkManager usa una copia temporal del perfil de Club
 con la banda, el canal y el punto de acceso elegidos. El perfil guardado
