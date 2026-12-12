@@ -309,15 +309,12 @@ class FakeDBusBroker:
 
     def close(self) -> None:
         self._stop.set()
-        try:
-            self.server_sock.shutdown(socket.SHUT_RDWR)
-        except OSError:
-            pass
-        try:
-            self.server_sock.close()
-        except OSError:
-            pass
+        # recv tiene timeout. Dejar terminar la respuesta pendiente antes
+        # de cerrar el extremo cliente. _serve cierra el servidor en finally.
         self._thread.join(timeout=2.0)
+        self.client_sock.close()
+        assert not self._thread.is_alive()
+
 
 
 def _wait_until(pred, timeout: float = 2.0) -> bool:

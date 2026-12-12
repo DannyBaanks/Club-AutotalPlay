@@ -176,24 +176,24 @@ class _RealBusWatcherHost:
 def isolated_dbus_session():
     if not sys.platform.startswith("linux") or shutil.which("dbus-daemon") is None:
         pytest.skip("requiere Linux con dbus-daemon")
-    proc = subprocess.Popen(
+    with subprocess.Popen(
         ["dbus-daemon", "--session", "--nofork", "--print-address=1"],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
-    )
-    assert proc.stdout is not None
-    addr = proc.stdout.readline().strip()
-    assert addr.startswith("unix:")
-    try:
-        yield addr
-    finally:
-        proc.terminate()
+    ) as proc:
         try:
-            proc.wait(timeout=3.0)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait(timeout=2.0)
+            assert proc.stdout is not None
+            addr = proc.stdout.readline().strip()
+            assert addr.startswith("unix:")
+            yield addr
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=3.0)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=2.0)
 
 
 def test_integracion_dbus_real_sni_lock_unlock_arranque_bloqueado_y_reinicio(
