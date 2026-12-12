@@ -1055,6 +1055,28 @@ def _same_channel_ap(dev, channel):
     return max(candidates)[1] if candidates else None
 
 
+def _activate_shared_wifi(info, target):
+    from . import nm_channel
+
+    dev = info["UP"]
+
+    def still_safe():
+        return (_hotspot_state() == info and not _connected_to_other_ssid()
+                and _nm_device_state(dev) in (30, 100))
+
+    try:
+        result = _run(["nmcli", "-g", "connection.uuid", "connection", "show", "id", SSID],
+                      timeout=5)
+        if result.returncode or len(result.stdout.split()) != 1:
+            return False
+        active = nm_channel.activate(result.stdout.strip(), SSID, dev, info["CH"], target,
+                                     still_safe, NMCLI_UP_WAIT)
+        return active and current_ssid() == SSID and current_bssid() == target.lower()
+    except (nm_channel.DBusError, OSError, subprocess.TimeoutExpired, KeyError, ValueError) as e:
+        log.warning("wifihost: no pude activar el perfil temporal (%s)", e)
+        return False
+
+
 def _wait_wifi_connected(deadline):
     """Espera conexion a NUESTRA red; una red ajena aborta la espera.
 
@@ -1118,16 +1140,16 @@ def bring_up_wifi():
             if not target:
                 log.warning("wifihost: sin Club visible en canal %s; conservo el AP", ch)
                 return False
-            # NetworkManager pudo iniciar otra conexion durante la consulta.
-            if (_nm_device_state(dev) not in (30, 100) or _connected_to_other_ssid()
-                    or _hotspot_state() != info):
+            if _nm_device_state(dev) not in (30, 100):
                 log.info("wifihost: enlace en transicion; no interrumpo NetworkManager")
                 return False
-            log.info("wifihost: reconecto %s en canal %s sin apagar el radio", dev, ch)
-            r = _nmcli_connection_up("ifname", dev, "ap", target)
-        else:
-            log.info("levantando %s con 'connection up' (radio intacto)", SSID)
-            r = _nmcli_connection_up()
+            log.info("wifihost: intento con perfil temporal en %s canal %s", dev, ch)
+            if _activate_shared_wifi(info, target):
+                return True
+            log.warning("wifihost: reconexion fallida; conservo el radio")
+            return False
+        log.info("levantando %s con 'connection up' (radio intacto)", SSID)
+        r = _nmcli_connection_up()
         if r.returncode == 0 and _wait_wifi_connected(30):
             log.info("WiFi OK en %.1fs SIN rfkill", time.time() - t0)
             return True
@@ -1137,7 +1159,7 @@ def bring_up_wifi():
         if _connected_to_other_ssid():
             return False
         # Un hotspot que aparecio durante el up tambien esta protegido.
-        if interlock_enabled() and (info or hotspot_active()):
+        if interlock_enabled() and hotspot_active():
             log.warning("wifihost: reconexion fallida; conservo el radio")
             return False
     # Toggle de radio como ULTIMO recurso. `connection up` puede fallar cuando
@@ -1166,7 +1188,7 @@ def bring_up_wifi():
     return False
 
 
-def _nmcli_connection_up(*target):
+def _nmcli_connection_up():
     """`nmcli connection up SSID` acotado; nunca lanza TimeoutExpired.
 
     Con timeout=45 y sin --wait, un AP que no responde dejaba el ciclo
@@ -1175,7 +1197,7 @@ def _nmcli_connection_up(*target):
     """
     try:
         return _run(
-            ["nmcli", "--wait", str(NMCLI_UP_WAIT), "connection", "up", SSID, *target],
+            ["nmcli", "--wait", str(NMCLI_UP_WAIT), "connection", "up", SSID],
             timeout=NMCLI_UP_WAIT + 5,
         )
     except subprocess.TimeoutExpired:

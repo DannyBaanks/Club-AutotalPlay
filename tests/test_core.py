@@ -336,15 +336,22 @@ def test_interlock_activo_no_apaga_radio(monkeypatch, tmp_path, rc):
             ))
         if "GENERAL.STATE" in cmd:
             return CompletedProcess(cmd, 0, "100 (conectado)\n")
-        calls.append(cmd)
-        if rc is None:
-            raise TimeoutExpired(cmd, timeout)
-        return CompletedProcess(cmd, rc, "", "")
+        assert "connection.uuid" in cmd
+        return CompletedProcess(cmd, 0, "original", "")
 
+    def activate(uid, ssid, dev, channel, mac, still_safe, timeout):
+        assert still_safe()
+        calls.append((uid, ssid, dev, channel, mac))
+        if rc is None:
+            raise TimeoutExpired("dbus", timeout)
+        return rc == 0
+
+    from club_autotalplay import nm_channel
+    monkeypatch.setattr(nm_channel, "activate", activate)
+    monkeypatch.setattr(core, "current_bssid", lambda: "48:4c:29:11:22:36")
     monkeypatch.setattr(core, "_run", run)
     assert core.bring_up_wifi() is (rc == 0)
-    assert calls == [["nmcli", "--wait", str(core.NMCLI_UP_WAIT), "connection",
-                      "up", core.SSID, "ifname", "wlo1", "ap", "48:4C:29:11:22:36"]]
+    assert calls == [("original", core.SSID, "wlo1", "5", "48:4C:29:11:22:36")]
 
 
 def test_interlock_kill_switch_usa_radio(monkeypatch, tmp_path):
