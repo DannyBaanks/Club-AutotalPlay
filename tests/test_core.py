@@ -1733,3 +1733,50 @@ def test_espera_cancelada_si_cambia_el_enlace(monkeypatch, tmp_path, change):
     state["hotspot_pending"]["since"] -= 11
     assert core._shared_link_wait(state)
     assert changed[0]
+
+
+@pytest.mark.parametrize("events,carrier,expected", [
+    ({}, "1", 20),                       # enlace estable
+    ({6: 2}, "1", 10),                   # vuelve durante la espera
+    ({6: 2, 8: 3}, "1", 12),             # roaming sucesivo
+    ({6: 2}, "0", 20),                   # volvio a perder enlace
+    ({6: 2, 7: None}, "1", 20),          # desaparece la interfaz
+    ({19: 2}, "1", 20),                  # no retrasar el sondeo normal
+])
+def test_espera_reasociacion_linux(monkeypatch, events, carrier, expected):
+    from io import StringIO
+    from club_autotalplay import daemon
+
+    elapsed = 0
+    count = 1
+
+    def sleep(step):
+        nonlocal elapsed, count
+        elapsed += step
+        count = events.get(elapsed, count)
+
+    def read_sysfs(path, encoding):
+        assert path.startswith("/sys/class/net/wlo1/")
+        if count is None:
+            raise FileNotFoundError
+        return StringIO(carrier if path.endswith("/carrier") else str(count))
+
+    monkeypatch.setattr(daemon, "open", read_sysfs, raising=False)
+    monkeypatch.setattr(daemon.time, "sleep", sleep)
+    daemon._wait_for_poll(20, {"flag": False}, "wlo1")
+    assert elapsed == expected
+
+
+def test_espera_sin_interfaz_respeta_parada(monkeypatch):
+    from club_autotalplay import daemon
+
+    stopping = {"flag": False}
+    steps = []
+
+    def stop(step):
+        steps.append(step)
+        stopping["flag"] = True
+
+    monkeypatch.setattr(daemon.time, "sleep", stop)
+    daemon._wait_for_poll(20, stopping)
+    assert steps == [0.5]

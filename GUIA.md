@@ -124,6 +124,14 @@ journalctl --user -u club-autotalplay -f     # logs en vivo
 ./Club-AutotalPlay-x86_64.AppImage gui --diag    # panel + diagnostico
 ```
 
+### Cuando vuelve el WiFi
+
+Mientras Club está en línea, el servicio de Linux comprueba si la tarjeta
+se volvió a conectar durante la espera entre sondeos. Si el enlace sigue
+activo cuatro segundos después, adelanta la revisión de Internet. El
+registro indica **WiFi reasociado**. Si la tarjeta no ofrece el contador
+de reconexiones, el servicio mantiene su intervalo habitual.
+
 ### Si hay WiFi pero falta Internet
 
 Si ves **portal-backoff**, el servicio conserva el enlace WiFi y deja en

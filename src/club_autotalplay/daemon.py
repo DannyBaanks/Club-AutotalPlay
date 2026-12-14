@@ -227,6 +227,47 @@ def run_once(state=None):
         return "busy"
 
 
+# En una reasociacion el DHCP puede tardar unos segundos mas que el enlace.
+_LINK_SETTLE = 4.0
+
+
+def _link_generation(dev):
+    """Leer solo el contador local. Sin sysfs se conserva el sondeo normal."""
+    if not dev or os.path.basename(dev) != dev or dev in (".", ".."):
+        return None
+    try:
+        with open(f"/sys/class/net/{dev}/carrier_up_count", encoding="ascii") as f:
+            return int(f.read())
+    except (OSError, ValueError):
+        return None
+
+
+def _wait_for_poll(seconds, stopping, dev=None):
+    """Adelantar el sondeo solo si el enlace volvio y se estabilizo."""
+    generation = _link_generation(dev)
+    ready_at = None
+    slept = 0.0
+    while slept < seconds and not stopping["flag"]:
+        step = min(0.5, seconds - slept)
+        time.sleep(step)
+        slept += step
+        if generation is None or stopping["flag"]:
+            continue
+        latest = _link_generation(dev)
+        if latest != generation:
+            generation = latest
+            ready_at = slept + _LINK_SETTLE
+        elif ready_at is not None and slept >= ready_at:
+            try:
+                with open(f"/sys/class/net/{dev}/carrier", encoding="ascii") as f:
+                    if f.read().strip() == "1":
+                        log.info("WiFi reasociado en %s; adelanto sondeo", dev)
+                        return
+            except OSError:
+                pass
+            ready_at = None
+
+
 def run(poll=None):
     """Loop infinito del daemon (bloqueante)."""
     if poll is None:
@@ -280,12 +321,12 @@ def run(poll=None):
             poll_eff = core.next_poll_seconds(state, action in _ONLINE_ACTIONS)
             if action in _HOLD_ACTIONS:
                 poll_eff = max(poll_eff, core.POLL_SECONDS)
-            # duerme en cortos para reaccionar rapido a la senal de parada
-            slept = 0.0
-            while slept < poll_eff and not stopping["flag"]:
-                step = min(0.5, poll_eff - slept)
-                time.sleep(step)
-                slept += step
+            dev = None
+            if (sys.platform.startswith("linux") and action in _ONLINE_ACTIONS
+                    and state.get("ssid") == core.SSID and state.get("wifi_connected")
+                    and poll_eff > _LINK_SETTLE):
+                dev = core.wifi_device()
+            _wait_for_poll(poll_eff, stopping, dev)
     finally:
         try:
             lock_fh.close()  # libera el lock de vida
