@@ -124,6 +124,14 @@ journalctl --user -u club-autotalplay -f     # logs en vivo
 ./Club-AutotalPlay-x86_64.AppImage gui --diag    # panel + diagnostico
 ```
 
+### Si hay WiFi pero falta Internet
+
+Si ves **portal-backoff**, el servicio conserva el enlace WiFi y deja en
+pausa los intentos de acceso hasta un minuto. Si el portal sigue pendiente,
+abre el navegador y completa el acceso oficial de Totalplay. La pausa
+termina al detectar Internet. Si se pierde el enlace WiFi, el servicio
+puede volver a conectarlo durante la pausa.
+
 ### Si compartes Internet con WiFiHost
 
 En una tarjeta que solo admite un canal simultáneo, el hotspot y Club tienen

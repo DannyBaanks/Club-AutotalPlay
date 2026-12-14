@@ -148,24 +148,53 @@ def test_ciclo_captive_grant_ok(monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# ciclo: captive -> grant falla -> bounce
+# ciclo: distinguir un portal pendiente de una desconexion WiFi
 # ---------------------------------------------------------------------------
 
-def test_ciclo_captive_grant_falla_hace_bounce(monkeypatch):
+@pytest.mark.parametrize("initial,streak", [("captive", 0), ("captive", 6), ("down", 0)])
+def test_portal_pendiente_conserva_wifi(monkeypatch, initial, streak):
+    probes = iter([(initial, CAPTIVE_LOC if initial == "captive" else None),
+                   ("captive", CAPTIVE_LOC), ("captive", CAPTIVE_LOC), ("online", None)])
+    monkeypatch.setattr(core, "probe", lambda: next(probes))
+    monkeypatch.setattr(core, "current_ssid", lambda: core.SSID)
+    monkeypatch.setattr(core, "handle_captive", lambda *_: False)
+    monkeypatch.setattr(core, "wifi_connected", lambda: True)
+    monkeypatch.setattr(core, "bring_up_wifi", lambda: pytest.fail("corte de WiFi innecesario"))
+
+    state = _fresh_state(fail_streak=streak)
+    assert core.cycle(state) == "portal-backoff"
+    assert state["probe"] == "captive"
+    assert not state["last_bounce"] and not state["fail_streak"]
+    assert core._portal_backoff_active(state)
+    monkeypatch.setattr(core, "handle_captive", lambda *_: pytest.fail("en espera"))
+    assert core.cycle(state) == "portal-backoff"
+    assert core.cycle(state) == "online"
+    assert "portal_down_until" not in state
+
+
+def test_caida_wifi_durante_pausa_del_portal(monkeypatch):
+    monkeypatch.setattr(core, "probe", lambda: ("down", None))
+    monkeypatch.setattr(core, "current_ssid", lambda: "")
+    monkeypatch.setattr(core, "wifi_connected", lambda: False)
+    monkeypatch.setattr(core, "bring_up_wifi", lambda: True)
+    monkeypatch.setattr(core.time, "sleep", lambda _: None)
+    state = _fresh_state()
+    core._pause_portal(state, 60)
+    assert core.cycle(state) == "portal-backoff"
+    assert state["last_bounce"]
+
+
+def test_portal_pendiente_con_perdida_de_enlace(monkeypatch):
     monkeypatch.setattr(core, "probe", lambda: ("captive", CAPTIVE_LOC))
     monkeypatch.setattr(core, "current_ssid", lambda: core.SSID)
-    monkeypatch.setattr(core, "grant_session", lambda p: False)
-    monkeypatch.setattr(core, "maybe_autocapture", lambda tag="captive": None)
-    monkeypatch.setattr(core, "save_state", lambda s: None)
-    monkeypatch.setattr(core, "wifi_connected", lambda: True)
+    monkeypatch.setattr(core, "handle_captive", lambda *_: False)
+    monkeypatch.setattr(core, "wifi_connected", lambda: False)
     monkeypatch.setattr(core, "bring_up_wifi", lambda: True)
-    # tras bounce: _try_grant_from_probe -> online
     monkeypatch.setattr(core, "_try_grant_from_probe", lambda s: True)
-    monkeypatch.setattr(core.time, "sleep", lambda s: None)  # sin sleeps reales
-
+    monkeypatch.setattr(core.time, "sleep", lambda s: None)
     state = _fresh_state()
-    action = core.cycle(state)
-    assert action == "bounced"
+    assert core.cycle(state) == "bounced"
+    assert state["last_bounce"]
 
 
 # ---------------------------------------------------------------------------
@@ -1063,7 +1092,8 @@ def test_ciclo_captive_cachea_params_aunque_grant_en_cooldown(monkeypatch):
 
     state = _fresh_state(last_grant_attempt=core.now_iso())  # cooldown activo
     action = core.cycle(state)
-    assert action == "failed"  # sin grant ni bounce exitosos
+    assert action == "portal-backoff"
+    assert not state["last_bounce"]
     assert state["last_portal_params"] == PORTAL_PARAMS  # params cacheados igual
 
 

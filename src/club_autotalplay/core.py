@@ -1379,12 +1379,17 @@ def _note_portal_down(state):
     prev = int(state.get("portal_backoff") or 0)
     wait = min(PORTAL_BACKOFF_MAX, prev * 2) if prev else PORTAL_BACKOFF_START
     state["portal_backoff"] = wait
+    _pause_portal(state, wait)
+    log.warning("portal caido (HTTP 5xx): sin bounce; reintento en %d s", wait)
+    return "portal-down"
+
+
+def _pause_portal(state, wait):
+    """Conservar el enlace mientras el portal impide la salida a Internet."""
     state["portal_down_until"] = datetime.fromtimestamp(
         time.time() + wait
     ).astimezone().isoformat(timespec="seconds")
     state["fail_streak"] = 0
-    log.warning("portal caido (HTTP 5xx): sin bounce; reintento en %d s", wait)
-    return "portal-down"
 
 
 def _clear_portal_down(state):
@@ -1453,6 +1458,7 @@ def cycle(state):
             return "bssid-unverified"
 
     if st == "online":
+        _clear_portal_down(state)
         _maybe_tls_check(state)
         state["fail_streak"] = 0
         return "online"
@@ -1488,11 +1494,9 @@ def cycle(state):
         )
         return "foreign-portal"
 
-    # Portal caido (5xx reciente): ni grant ni bounce hasta que venza la
-    # espera. El WiFi no tiene nada que arreglar y el streak no sube, asi la
-    # escalada no termina re-boteando el radio por culpa del servidor.
+    # La pausa del portal no debe impedir recuperar el enlace si se pierde.
     if _portal_backoff_active(state) and (st == "captive" or wifi_connected()):
-        log.info("portal caido (5xx); espero hasta %s", state.get("portal_down_until"))
+        log.info("portal pendiente; espero hasta %s", state.get("portal_down_until"))
         return "portal-backoff"
 
     state["fail_streak"] = int(state.get("fail_streak") or 0) + 1
@@ -1546,7 +1550,7 @@ def cycle(state):
             if res:
                 state["fail_streak"] = 0
                 return "recovered" if res == RECOVERED else "granted"
-            # grant fallo -> cae al re-botear abajo (no nos quedamos esperando)
+            # Comprobar el enlace de nuevo antes de intervenir.
         else:
             log.info("cooldown de grant activo (%s)", last)
         # El portal responde: reiniciar la STA solo corta el uplink compartido.
@@ -1609,10 +1613,16 @@ def cycle(state):
         attempted = state.get("last_grant_attempt", "") != cycle_started_attempt
         log.info("restaurado sin bounce (re-probe previo al radio)")
         return "granted" if attempted else "recovered"
-    elif protected and recheck == "captive":
-        # El portal reaparecio durante la espera. Recoger el redirect fresco.
+    elif recheck == "captive":
+        # El portal responde y la WiFi sigue asociada. Reactivar el perfil
+        # cortaria el enlace incluso si el servidor solo cerro la conexion.
         state["probe"] = recheck
-        return "hotspot-wait"
+        if protected:
+            return "hotspot-wait"
+        _pause_portal(state, PORTAL_BACKOFF_MAX)
+        log.warning("portal pendiente con WiFi activo; conservo el enlace durante %d s",
+                    PORTAL_BACKOFF_MAX)
+        return "portal-backoff"
     last_bounce = state.get("last_bounce", "")
     can_bounce = escalate or not (last_bounce and (time.time() - _iso_to_epoch(last_bounce)) < WIFI_RETRY_SECONDS)
     if not can_bounce:

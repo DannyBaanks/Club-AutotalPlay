@@ -217,7 +217,7 @@ _ACTION_TEXT = {
     "other-network": "estás en otra red; no toco nada",
     "failed": "no se pudo reconectar (revisa Diagnóstico)",
     "portal-down": "el portal de Totalplay está caído (5xx); reintento sin tocar el WiFi",
-    "portal-backoff": "el portal sigue caído; esperando para reintentar",
+    "portal-backoff": "portal pendiente, se conserva la conexión WiFi",
 }
 
 
