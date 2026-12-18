@@ -131,7 +131,10 @@ def _cycle_lock(timeout=LOCK_TIMEOUT):
     fh = open(_cycle_lock_path(), "a+")
     try:
         deadline = time.time() + timeout
-        if core.IS_WINDOWS:
+        # El primitivo de lock depende del SO real, no de core.IS_WINDOWS: las
+        # pruebas fuerzan IS_WINDOWS=False para simular Linux y en Windows no
+        # existe fcntl.
+        if sys.platform.startswith("win"):
             import msvcrt
             while True:
                 if time.time() >= deadline:
