@@ -36,6 +36,9 @@ from datetime import datetime
 # --- Config ---------------------------------------------------------------
 SSID = "Club_Totalplay_WiFi"
 IS_WINDOWS = sys.platform.startswith("win")
+# Permisos POSIX (chmod/fchmod) dependen del SO real: las pruebas fuerzan
+# IS_WINDOWS=False para simular Linux, y en Windows no existe os.fchmod.
+_POSIX_PERMS = os.name == "posix"
 # DEV: en Linux se detecta bajo demanda (nmcli); en Windows tambien (netsh).
 # No se fija aqui: en otra maquina la interfaz puede no ser wlo1.
 DEV = None
@@ -145,7 +148,7 @@ def _private_dir(path):
     archivo rotado ya no importan.
     """
     os.makedirs(path, mode=0o700, exist_ok=True)
-    if not IS_WINDOWS:
+    if _POSIX_PERMS:
         try:
             os.chmod(path, 0o700)
         except OSError as e:
@@ -190,11 +193,11 @@ def save_state(state):
         if hasattr(os, "O_CLOEXEC"):
             flags |= os.O_CLOEXEC
         fd = os.open(tmp, flags, 0o600)
-        if not IS_WINDOWS:
+        if _POSIX_PERMS:
             os.fchmod(fd, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(state, f, indent=2)
-        if not IS_WINDOWS:
+        if _POSIX_PERMS:
             os.chmod(tmp, 0o600)
         for espera in _STATE_REPLACE_BACKOFF:
             if espera:
